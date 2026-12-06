@@ -91,6 +91,7 @@ import com.hotsteel.deepseekhot.StreamMode
 import com.hotsteel.deepseekhot.data.Block
 import com.hotsteel.deepseekhot.data.ChatMsg
 import com.hotsteel.deepseekhot.data.PromptPresets
+import com.hotsteel.deepseekhot.net.ModelCapabilities
 import com.hotsteel.deepseekhot.ui.liquid.LocalAmbientBackdrop
 import com.hotsteel.deepseekhot.ui.liquid.liquidGlass
 import com.hotsteel.deepseekhot.ui.theme.LocalPalette
@@ -106,9 +107,11 @@ import kotlinx.coroutines.launch
 /** 思考强度的简短中文名，顶栏与输入框胶囊共用。 */
 fun effortLabel(level: String): String = when (level) {
     "none" -> "不思考"
+    "minimal" -> "极速思考"
     "low" -> "轻度思考"
+    "medium" -> "均衡思考"
     "high" -> "深度思考"
-    "max" -> "极限思考"
+    "max", "xhigh" -> "极限思考"
     else -> level
 }
 
@@ -141,7 +144,7 @@ fun ChatScreen(
         val q = searchQuery.trim()
         if (q.isEmpty() || conv == null) emptyList()
         else conv.messages.mapIndexedNotNull { idx, m ->
-            if (m.plainText.contains(q, ignoreCase = true)) idx else null
+            if (m.summaryText.contains(q, ignoreCase = true)) idx else null
         }
     }
     LaunchedEffect(searchMatches) {
@@ -159,6 +162,16 @@ fun ChatScreen(
     val messageCount = conv?.messages?.size ?: 0
     val currentModel = vm.models.firstOrNull { it.id == vm.settings.model }
     val modelName = currentModel?.displayName ?: vm.settings.model
+    val caps = vm.capabilities
+    val topSubtitle = when {
+        caps.isGeneratingImage -> {
+            val imgModel = ModelCapabilities.effectiveImageModel(vm.settings)
+            val sizeLabel = if (vm.settings.imageSize == "auto") "生图模式" else "生图 · ${vm.settings.imageSize}"
+            "$imgModel · $sizeLabel"
+        }
+        caps.reasoning -> "${modelName.removePrefix("DeepSeek ")} · ${effortLabel(vm.settings.effort)}"
+        else -> "${modelName.removePrefix("DeepSeek ")} · ${vm.gateway.label}"
+    }
 
     // 贴底判定直接用「还能不能继续往下滚」，并在自动跟随流式输出时抑制回底按钮闪烁
     val atBottom by remember {
@@ -255,6 +268,7 @@ fun ChatScreen(
                             toolSig += b.sources.size * 7 + b.queries.size * 3 + b.status.hashCode()
                         }
                         is Block.Refusal -> textLen += b.text.length
+                        is Block.Image -> toolSig += b.id.hashCode()
                     }
                 }
             }
@@ -281,7 +295,7 @@ fun ChatScreen(
 
     fun send() {
         when {
-            vm.settings.apiKey.isBlank() -> vm.showToast("请先在设置中填写 API Key")
+            !vm.hasCredentials -> vm.showToast("请先在设置中配置 API Key 或登录 OpenAI")
             vm.pending.any { it.status == "uploading" } -> vm.showToast("文件还在上传解析中，请稍候")
             else -> {
                 if (vm.settings.haptics) haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
@@ -297,8 +311,8 @@ fun ChatScreen(
     Column(Modifier.fillMaxSize()) {
         TopBar(
             title = conv?.title?.ifBlank { null } ?: "新对话",
-            model = modelName,
-            effort = vm.settings.effort,
+            subtitle = topSubtitle,
+            supportsBalance = vm.gateway.supportsBalance,
             canStartNew = conv != null,
             showDivider = scrolled && messageCount > 0,
             hasConversation = conv != null,
@@ -364,12 +378,19 @@ fun ChatScreen(
         Box(Modifier.weight(1f)) {
             if (conv == null || conv.messages.isEmpty()) {
                 Welcome(
-                    hasKey = vm.settings.apiKey.isNotBlank(),
-                    onPick = { text ->
-                        if (vm.settings.apiKey.isBlank()) {
-                            // 没有 Key 时先把示例放进输入框，避免点了没反应
+                    hasKey = vm.hasCredentials,
+                    isOpenAi = vm.gateway.isOpenAi,
+                    isCodex = vm.gateway.isCodex,
+                    authMode = vm.settings.authMode,
+                    imageGenEnabled = caps.isGeneratingImage,
+                    supportsImageGen = caps.imageGeneration,
+                    onPick = { text, enableImageGen ->
+                        if (enableImageGen && caps.imageGeneration && !caps.isGeneratingImage) {
+                            vm.updateSettings { s -> s.copy(generateImages = true) }
+                        }
+                        if (!vm.hasCredentials) {
                             vm.pendingText = text
-                            vm.showToast("请先在设置中填写 API Key")
+                            vm.showToast("请先在设置中配置 API Key 或登录 OpenAI")
                         } else {
                             vm.send(text, emptyList())
                         }
@@ -387,7 +408,11 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    itemsIndexed(conv.messages, key = { idx, m -> "${m.id}_$idx" }) { index, msg ->
+                    itemsIndexed(
+                        conv.messages,
+                        key = { idx, m -> "${m.id}_$idx" },
+                        contentType = { _, m -> m.role },
+                    ) { index, msg ->
                         val isLast = index == conv.messages.lastIndex
                         val live = vm.live
                         val hideForRegen = live != null &&
@@ -419,6 +444,8 @@ fun ChatScreen(
                                     versions = msg.replies.size,
                                     activeVersion = msg.active,
                                     speaking = vm.tts.playingId == msg.id || vm.ttsBusyId == msg.id,
+                                    allowSpeak = vm.gateway.supportsVoice,
+                                    allowReasoningHint = caps.reasoning,
                                     starred = msg.starred,
                                     onCopy = { Sys.copy(context, msg.plainText) },
                                     onRegenerate = { vm.regenerate(msg.id) },
@@ -428,6 +455,7 @@ fun ChatScreen(
                                     onToggleStar = { vm.toggleStar(msg.id) },
                                     onFork = { vm.forkConversation(msg.id) },
                                     onShare = { Sys.share(context, msg.plainText) },
+                                    onEditImage = if (vm.gateway.isOpenAi) ({ img -> vm.startImageEdit(img) }) else null,
                                     modifier = itemModifier,
                                 )
                             }
@@ -435,7 +463,7 @@ fun ChatScreen(
                     }
 
                     vm.live?.let { live ->
-                        item(key = "live") {
+                        item(key = "live", contentType = "assistant") {
                             LiveMessageItem(vm, live, Modifier.widthIn(max = 760.dp))
                         }
                     }
@@ -496,16 +524,35 @@ fun ChatScreen(
             streaming = vm.streaming,
             uploading = vm.uploading,
             asrBusy = vm.asrBusy,
-            allowAttach = vm.gateway.supportsFiles,
-            allowVoice = vm.gateway.supportsVoice,
+            allowFile = caps.fileInput,
+            allowImage = caps.imageInput,
+            allowVoice = caps.voice,
+            showThink = caps.reasoning,
             thinkActive = vm.settings.effort != "none",
-            thinkLabel = when (vm.settings.effort) {
-                "low" -> "深度思考 · 轻度"
-                "max" -> "深度思考 · 极限"
-                else -> "深度思考"
+            thinkLabel = if (vm.gateway.isOpenAi) {
+                val shortEffort = when (vm.settings.effort) {
+                    "minimal" -> "极速"
+                    "low" -> "低"
+                    "medium" -> "中"
+                    "max", "xhigh" -> "极限"
+                    else -> "高"
+                }
+                "推理 · $shortEffort"
+            } else {
+                when (vm.settings.effort) {
+                    "low" -> "深度思考 · 轻度"
+                    "medium" -> "深度思考 · 均衡"
+                    "max" -> "深度思考 · 极限"
+                    else -> "深度思考"
+                }
             },
             onToggleThink = {
-                if (vm.settings.effort != "none") {
+                if (vm.gateway.isOpenAi) {
+                    val levels = currentModel?.efforts.orEmpty().ifEmpty { listOf("low", "medium", "high") }
+                    val curIdx = levels.indexOf(vm.settings.effort)
+                    val nextLevel = levels[(curIdx + 1).coerceAtLeast(0) % levels.size]
+                    vm.setEffort(nextLevel)
+                } else if (vm.settings.effort != "none") {
                     vm.setEffort("none")
                 } else {
                     val fallback = currentModel?.defaultEffort?.takeIf { it != "none" }
@@ -515,8 +562,31 @@ fun ChatScreen(
                     vm.setEffort(fallback)
                 }
             },
+            showWeb = caps.webSearch,
             webActive = vm.settings.webSearch,
             onToggleWeb = { vm.updateSettings { s -> s.copy(webSearch = !s.webSearch) } },
+            showImageGen = caps.imageGeneration,
+            imageGenActive = caps.isGeneratingImage,
+            imageGenLabel = if (caps.isGeneratingImage && vm.settings.imageSize != "auto") {
+                "生图 · ${vm.settings.imageSize}"
+            } else {
+                "生图"
+            },
+            onToggleImageGen = {
+                if (ModelCapabilities.isImageModel(vm.settings.model)) {
+                    vm.showToast("当前模型为专用图像模型，点击顶部模型栏可切回对话模型")
+                    onShowModels()
+                } else {
+                    val next = !vm.settings.generateImages
+                    vm.updateSettings { s -> s.copy(generateImages = next) }
+                }
+            },
+            providerName = when {
+                vm.gateway.isCodex -> "ChatGPT"
+                vm.gateway.isOpenAi -> "OpenAI"
+                vm.gateway.isOpencode -> vm.gateway.label
+                else -> "DeepSeek"
+            },
             presetBadge = PromptPresets.byId(conv?.presetId ?: vm.settings.activePresetId).badge,
             onOpenPresets = { showPresets = true },
             onSend = { send() },
@@ -599,7 +669,7 @@ private fun StreamingStatus(live: LiveReply) {
         }
     }
     val elapsed = (now - live.startedAt).coerceAtLeast(0)
-    val tokens = (live.text.length / 2.2).toInt()
+    val tokens = (live.textLength / 2.2).toInt()
     val speed = if (elapsed > 0 && tokens > 0) tokens * 1000f / elapsed else 0f
     Row(
         Modifier
@@ -611,7 +681,15 @@ private fun StreamingStatus(live: LiveReply) {
         Spacer(Modifier.width(8.dp))
         Text(
             text = buildString {
-                append(if (live.blocks.any { it is Block.Thinking && it.endedAt == null }) "正在思考" else "正在生成")
+                val drawing = live.blocks.any { it is Block.Tool && it.kind == "image_generation" && it.status == "running" }
+                val thinking = live.blocks.any { it is Block.Thinking && it.endedAt == null }
+                append(
+                    when {
+                        drawing -> "正在绘制图像"
+                        thinking -> "正在思考"
+                        else -> "正在生成"
+                    }
+                )
                 append(" · ")
                 append(Fmt.duration(elapsed))
                 if (tokens > 0) {
@@ -638,8 +716,8 @@ private fun displayName(vm: AppViewModel, id: String): String =
 @Composable
 private fun TopBar(
     title: String,
-    model: String,
-    effort: String,
+    subtitle: String,
+    supportsBalance: Boolean,
     canStartNew: Boolean,
     showDivider: Boolean,
     hasConversation: Boolean,
@@ -714,12 +792,12 @@ private fun TopBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "${model.removePrefix("DeepSeek ")} · ${effortLabel(effort)}",
+                        text = subtitle,
                         color = p.faint,
                         fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 190.dp),
+                        modifier = Modifier.widthIn(max = 205.dp),
                     )
                     Icon(Icons.Rounded.KeyboardArrowDown, "切换模型", tint = p.faint, modifier = Modifier.size(15.dp))
                 }
@@ -786,7 +864,7 @@ private fun TopBar(
                             onClick = { menu = false; onBookmarks() },
                         )
                         DropdownMenuItem(
-                            text = { Text("用量与余额") },
+                            text = { Text(if (supportsBalance) "用量与余额" else "用量统计") },
                             leadingIcon = { Icon(Icons.Rounded.AccountBalanceWallet, null, tint = p.dim) },
                             onClick = { menu = false; onUsage() },
                         )
@@ -816,7 +894,7 @@ private fun LiveMessageItem(vm: AppViewModel, live: LiveReply, modifier: Modifie
             Text("续写中…", color = p.faint, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
         }
         AssistantMessageItem(
-            msg = ChatMsg(role = "assistant", id = "live"),
+            msg = remember(live) { ChatMsg(role = "assistant", id = "live") },
             blocks = live.blocks.toList(),
             status = live.status,
             usage = live.usage,
@@ -830,6 +908,8 @@ private fun LiveMessageItem(vm: AppViewModel, live: LiveReply, modifier: Modifie
             versions = 1,
             activeVersion = 0,
             speaking = false,
+            allowSpeak = vm.gateway.supportsVoice,
+            allowReasoningHint = vm.capabilities.reasoning,
             onCopy = {},
             onRegenerate = {},
             onContinue = {},

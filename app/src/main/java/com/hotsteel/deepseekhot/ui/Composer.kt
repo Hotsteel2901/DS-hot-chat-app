@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
@@ -82,6 +83,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -96,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
 import com.hotsteel.deepseekhot.audio.VoiceRecorder
 import com.hotsteel.deepseekhot.data.Attachment
 import com.hotsteel.deepseekhot.ui.liquid.LocalAmbientBackdrop
@@ -124,13 +127,21 @@ fun Composer(
     onSend: () -> Unit,
     onStop: () -> Unit,
     onTranscribe: (File) -> Unit,
-    allowAttach: Boolean = true,
+    allowFile: Boolean = true,
+    allowImage: Boolean = true,
     allowVoice: Boolean = true,
+    showThink: Boolean = true,
     thinkActive: Boolean = true,
     thinkLabel: String = "深度思考",
     onToggleThink: () -> Unit = {},
+    showWeb: Boolean = true,
     webActive: Boolean = true,
     onToggleWeb: () -> Unit = {},
+    showImageGen: Boolean = false,
+    imageGenActive: Boolean = false,
+    imageGenLabel: String = "生图",
+    onToggleImageGen: () -> Unit = {},
+    providerName: String = "DeepSeek",
     presetBadge: String? = null,
     onOpenPresets: (() -> Unit)? = null,
     onHint: (String) -> Unit = {},
@@ -268,7 +279,9 @@ fun Composer(
                                 text = when {
                                     recorder.recording -> "正在聆听…"
                                     asrBusy -> "正在识别语音…"
-                                    else -> "给 DeepSeek 发送消息"
+                                    imageGenActive && attachments.any { it.isImage } -> "描述画面修改要求（如换背景、改风格）…"
+                                    imageGenActive -> "描述你想生成的画面细节…"
+                                    else -> "给 $providerName 发送消息"
                                 },
                                 color = p.faint,
                                 fontSize = 16.sp,
@@ -293,9 +306,16 @@ fun Composer(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PillToggle(thinkLabel, Icons.Rounded.Psychology, thinkActive, onToggleThink)
-                    PillToggle("联网搜索", Icons.Rounded.Language, webActive, onToggleWeb)
-                    if (onOpenPresets != null && !presetBadge.isNullOrBlank()) {
+                    if (showThink) {
+                        PillToggle(thinkLabel, Icons.Rounded.Psychology, thinkActive, onToggleThink)
+                    }
+                    if (showWeb) {
+                        PillToggle("联网搜索", Icons.Rounded.Language, webActive, onToggleWeb)
+                    }
+                    if (showImageGen) {
+                        PillToggle(imageGenLabel, Icons.Rounded.Palette, imageGenActive, onToggleImageGen)
+                    }
+                    if (!imageGenActive && onOpenPresets != null && !presetBadge.isNullOrBlank()) {
                         PillToggle(
                             text = presetBadge,
                             icon = Icons.Rounded.AutoAwesome,
@@ -306,37 +326,55 @@ fun Composer(
                 }
                 Spacer(Modifier.width(4.dp))
 
-                if (allowAttach) Box {
-                    IconTap(
-                        Icons.Rounded.AttachFile,
-                        "添加附件",
-                        onClick = { attachMenu = true },
+                when {
+                    allowFile && allowImage -> Box {
+                        IconTap(
+                            Icons.Rounded.AttachFile,
+                            "添加附件",
+                            onClick = { attachMenu = true },
+                            tint = p.dim,
+                            iconSize = 21.dp,
+                        )
+                        DropdownMenu(
+                            expanded = attachMenu,
+                            onDismissRequest = { attachMenu = false },
+                            containerColor = p.surface,
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("上传文件") },
+                                leadingIcon = { Icon(Icons.Rounded.AttachFile, null, tint = p.dim) },
+                                onClick = {
+                                    attachMenu = false
+                                    onPickFile()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("上传图片") },
+                                leadingIcon = { Icon(Icons.Rounded.Image, null, tint = p.dim) },
+                                onClick = {
+                                    attachMenu = false
+                                    onPickImage()
+                                },
+                            )
+                        }
+                    }
+
+                    allowImage -> IconTap(
+                        Icons.Rounded.Image,
+                        if (imageGenActive) "添加参考图编辑" else "添加图片",
+                        onClick = onPickImage,
                         tint = p.dim,
                         iconSize = 21.dp,
                     )
-                    DropdownMenu(
-                        expanded = attachMenu,
-                        onDismissRequest = { attachMenu = false },
-                        containerColor = p.surface,
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("上传文件") },
-                            leadingIcon = { Icon(Icons.Rounded.AttachFile, null, tint = p.dim) },
-                            onClick = {
-                                attachMenu = false
-                                onPickFile()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("上传图片") },
-                            leadingIcon = { Icon(Icons.Rounded.Image, null, tint = p.dim) },
-                            onClick = {
-                                attachMenu = false
-                                onPickImage()
-                            },
-                        )
-                    }
+
+                    allowFile -> IconTap(
+                        Icons.Rounded.AttachFile,
+                        "上传文件",
+                        onClick = onPickFile,
+                        tint = p.dim,
+                        iconSize = 21.dp,
+                    )
                 }
 
                 if (allowVoice && field.text.isEmpty() && !streaming) {
@@ -524,6 +562,15 @@ private fun AttachmentChip(att: Attachment, onRemove: () -> Unit) {
         ) {
             if (att.status == "uploading") {
                 TypingDots(size = 3.dp, color = p.primary)
+            } else if (att.isImage && att.localPath != null && att.status == "ready") {
+                AsyncImage(
+                    model = File(att.localPath),
+                    contentDescription = att.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                )
             } else {
                 Text(
                     att.name.substringAfterLast('.', "file").take(4).uppercase(),

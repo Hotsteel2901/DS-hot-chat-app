@@ -16,6 +16,9 @@ import androidx.lifecycle.viewModelScope
 import com.hotsteel.deepseekhot.audio.TtsPlayer
 import com.hotsteel.deepseekhot.audio.TtsTextPrep
 import com.hotsteel.deepseekhot.data.AppSettings
+import com.hotsteel.deepseekhot.data.AuthMode
+import com.hotsteel.deepseekhot.data.EncryptedOpenAiTokenStore
+import com.hotsteel.deepseekhot.data.GeneratedImageStore
 import com.hotsteel.deepseekhot.data.Attachment
 import com.hotsteel.deepseekhot.data.Balance
 import com.hotsteel.deepseekhot.data.Block
@@ -35,7 +38,13 @@ import com.hotsteel.deepseekhot.net.ApiException
 import com.hotsteel.deepseekhot.net.ChatEngine
 import com.hotsteel.deepseekhot.net.Gateways
 import com.hotsteel.deepseekhot.net.ApiGateway
+import com.hotsteel.deepseekhot.net.ModelCapabilities
 import com.hotsteel.deepseekhot.net.StreamEvent
+import com.hotsteel.deepseekhot.net.StreamEventBatcher
+import com.hotsteel.deepseekhot.net.OpenAiAuth
+import com.hotsteel.deepseekhot.net.OpenAiDeviceCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import com.hotsteel.deepseekhot.util.MarkdownExporter
 import com.hotsteel.deepseekhot.util.Pricing
 import kotlinx.coroutines.Dispatchers
@@ -67,14 +76,19 @@ class LiveReply {
     val text: String
         get() = blocks.filterIsInstance<Block.Text>().joinToString("") { it.text }
 
+    val textLength: Int
+        get() = blocks.sumOf { if (it is Block.Text) it.text.length else 0 }
+
     val elapsedMs: Long
         get() = if (startedAt > 0) ((if (finishedAt > 0) finishedAt else System.currentTimeMillis()) - startedAt) else 0
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val api = ApiClient()
-    private val engine = ChatEngine(api)
+    private val openAiAuth = OpenAiAuth(EncryptedOpenAiTokenStore(app))
+    private val api = ApiClient(openAiAuth)
+    private val imageStore = GeneratedImageStore(File(app.filesDir, "generated_images"))
+    private val engine = ChatEngine(api, imageStore)
     private val repo = ConversationRepository(app)
     private val settingsStore = SettingsStore(app)
     private val statsStore = StatsStore(app)
@@ -83,8 +97,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var settings by mutableStateOf(AppSettings())
         private set
 
-    /** 由 Base URL 推断的网关能力（OpenCode v2 / Go / Zen、DeepSeek 官方） */
+    var openAiAccount by mutableStateOf<String?>(null)
+        private set
+    var openAiLoginBusy by mutableStateOf(false)
+        private set
+    var openAiDeviceCode by mutableStateOf<OpenAiDeviceCode?>(null)
+        private set
+    var openAiLoginError by mutableStateOf<String?>(null)
+        private set
+    val hasCredentials: Boolean
+        get() = if (settings.authMode == AuthMode.OPENAI_OAUTH) openAiAccount != null else settings.apiKey.isNotBlank()
+
+    /** 由 Base URL 推断的网关能力（OpenCode v2 / Go / Zen、OpenAI、DeepSeek 官方） */
     val gateway: ApiGateway get() = Gateways.of(settings)
+    val currentModelInfo: ModelInfo?
+        get() = models.firstOrNull { it.id == settings.model }
+    val capabilities: ModelCapabilities
+        get() = ModelCapabilities.of(settings, currentModelInfo)
     var conversations by mutableStateOf<List<Conversation>>(emptyList())
         private set
     var current by mutableStateOf<Conversation?>(null)
@@ -122,12 +151,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var streamJob: Job? = null
     private val deletedIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var ttsJob: Job? = null
+    private var modelsJob: Job? = null
+    private var loginJob: Job? = null
+    private var loginAttempt = 0
 
     init {
+        viewModelScope.launch { openAiAuth.account.collect { openAiAccount = it } }
         viewModelScope.launch {
             settings = runCatching { settingsStore.flow.first() }.getOrDefault(AppSettings())
+            if (settings.protocol !in gateway.protocols) settings = settings.copy(protocol = gateway.protocols.first())
+            if (gateway.isOpenAi) models = openAiModels(gateway.isCodex)
+            try {
+                openAiAuth.restore()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                openAiLoginError = "无法读取 OpenAI 登录凭据，请重新登录"
+            }
             conversations = runCatching { repo.loadAll() }.getOrDefault(emptyList())
-            stats = runCatching { statsStore.load() }.getOrDefault(UsageStats())
+            stats = withContext(Dispatchers.IO) {
+                runCatching { statsStore.load() }.getOrDefault(UsageStats())
+            }
             if (conversations.isEmpty()) {
                 current = null
             } else {
@@ -141,25 +185,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val old = settings
         var next = transform(old)
-        if (next.model != old.model) {
+        val nextGateway = Gateways.of(next)
+        if (next.protocol !in nextGateway.protocols) next = next.copy(protocol = nextGateway.protocols.first())
+        val connectionChanged = next.baseUrl != old.baseUrl || next.authMode != old.authMode || next.apiKey != old.apiKey
+        if (connectionChanged) {
+            stopStreaming()
+            stopSpeak()
+            modelsJob?.cancel()
+            modelsLoading = false
+            modelsError = null
+            balance = null
+            models = if (nextGateway.isOpenAi) openAiModels(nextGateway.isCodex) else defaultModels()
+            if (nextGateway.isOpenAi != Gateways.of(old).isOpenAi || next.authMode != old.authMode) {
+                next = next.copy(model = models.first().id, effort = "high")
+            }
+        }
+        if (next.model != old.model || nextGateway.isOpenAi) {
             val model = models.firstOrNull { it.id == next.model }
-            if (model != null && model.efforts.isNotEmpty() && next.effort != "none" && next.effort !in model.efforts) {
+            if (model != null && model.efforts.isNotEmpty() &&
+                (next.effort != "none" || nextGateway.isOpenAi) && next.effort !in model.efforts) {
                 val fallback = model.defaultEffort ?: model.efforts.first()
                 next = next.copy(effort = fallback)
             }
         }
+        val nextCaps = ModelCapabilities.of(next, models.firstOrNull { it.id == next.model })
+        if (!nextCaps.fileInput) {
+            pending.removeAll { !it.isImage }
+        }
+        if (!nextCaps.imageInput) {
+            pending.removeAll { it.isImage }
+        }
         settings = next
         viewModelScope.launch { settingsStore.save(next) }
-        if (next.apiKey.isNotBlank() && next.apiKey != old.apiKey) {
-            refreshModels(silent = true)
-            refreshBalance(silent = true)
-        }
     }
 
     fun setApiKey(key: String) = updateSettings { it.copy(apiKey = key.trim()) }
     fun setProtocol(p: Protocol) = updateSettings { it.copy(protocol = p) }
     fun setModel(id: String) = updateSettings { it.copy(model = id) }
     fun setEffort(level: String) = updateSettings { it.copy(effort = level) }
+
+    fun beginOpenAiLogin() {
+        if (openAiLoginBusy) return
+        val attempt = ++loginAttempt
+        openAiLoginBusy = true
+        openAiLoginError = null
+        openAiDeviceCode = null
+        loginJob = viewModelScope.launch {
+            try {
+                val code = openAiAuth.oauth.begin()
+                openAiDeviceCode = code
+                val tokens = openAiAuth.oauth.complete(code)
+                openAiAuth.signIn(tokens)
+                updateSettings { it.copy(authMode = AuthMode.OPENAI_OAUTH, protocol = Protocol.RESPONSES) }
+                toast = "OpenAI 登录成功"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt == loginAttempt) openAiLoginError = e.message ?: "OpenAI 登录失败"
+            } finally {
+                if (attempt == loginAttempt) {
+                    openAiLoginBusy = false
+                    openAiDeviceCode = null
+                }
+            }
+        }
+    }
+
+    fun cancelOpenAiLogin() {
+        loginAttempt++
+        loginJob?.cancel()
+        loginJob = null
+        openAiLoginBusy = false
+        openAiDeviceCode = null
+    }
+
+    fun signOutOpenAi() {
+        if (openAiLoginBusy) return
+        cancelOpenAiLogin()
+        stopStreaming()
+        modelsJob?.cancel()
+        openAiLoginBusy = true
+        viewModelScope.launch {
+            try {
+                openAiAuth.signOut()
+                openAiLoginError = null
+                toast = "已退出本机 OpenAI 登录"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                openAiLoginError = "无法清除本机凭据，请重试"
+            } finally {
+                openAiLoginBusy = false
+            }
+        }
+    }
 
     // ------------------------------------------------------------ 会话
 
@@ -291,8 +410,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ 发送 / 生成
 
     fun send(text: String, attachments: List<Attachment>) {
-        if (settings.apiKey.isBlank()) {
-            toast = "请先在设置中填写 API Key"
+        if (!hasCredentials) {
+            toast = "请先在设置中配置 API Key 或登录 OpenAI"
             return
         }
         if (streaming) return
@@ -368,15 +487,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         targetId: String? = null,
         continueText: String? = null,
     ) {
-        if (settings.apiKey.isBlank()) {
-            toast = "请先在设置中填写 API Key"
+        if (!hasCredentials) {
+            toast = "请先在设置中配置 API Key 或登录 OpenAI"
             return
         }
+        val requestSettings = settings
+        val requestModel = models.firstOrNull { it.id == requestSettings.model }
+        val requestCaps = ModelCapabilities.of(requestSettings, requestModel)
         val lr = LiveReply().apply {
             this.mode = mode
             this.targetId = targetId
-            model = settings.model
-            protocol = settings.protocol.label
+            model = if (requestCaps.isGeneratingImage) {
+                ModelCapabilities.effectiveImageModel(requestSettings)
+            } else {
+                requestSettings.model
+            }
+            protocol = if (requestCaps.isGeneratingImage) "Images API" else requestSettings.protocol.label
         }
         live = lr
         streaming = true
@@ -385,9 +511,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         streamJob = viewModelScope.launch {
             var failed: String? = null
+            val batcher = StreamEventBatcher { ev -> applyEvent(lr, ev, start) }
+            val flushJob = launch {
+                while (true) {
+                    delay(32)
+                    batcher.flush()
+                }
+            }
             try {
-                engine.stream(conv, settings, continueText).collect { ev ->
-                    applyEvent(lr, ev, start)
+                engine.stream(conv, requestSettings, continueText, requestModel).collect { ev ->
+                    batcher.add(ev)
                     if (ev is StreamEvent.Done) return@collect
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -397,6 +530,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Throwable) {
                 failed = e.message ?: e.javaClass.simpleName
             } finally {
+                flushJob.cancel()
+                // 不挂起，确保停止生成或网络失败时仍保留最后一批已收到的文字。
+                batcher.flush()
                 val stopped = stopping
                 stopping = false
                 streaming = false
@@ -411,7 +547,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     else -> lr.status = "done"
                 }
                 if (lr.usage == null) {
-                    lr.usage = Usage(output = estimateTokens(lr.text))
+                    lr.usage = Usage(output = (lr.textLength / 2.2).toInt())
                 }
                 commit(lr, conv)
                 live = null
@@ -419,10 +555,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun estimateTokens(text: String): Int = (text.length / 2.2).toInt()
-
     private fun applyEvent(lr: LiveReply, ev: StreamEvent, start: Long) {
         when (ev) {
+            is StreamEvent.ImageReady -> {
+                if (lr.ttftMs == 0L) lr.ttftMs = SystemClock.elapsedRealtime() - start
+                lr.blocks.add(ev.image)
+            }
+
             is StreamEvent.TextDelta -> {
                 if (lr.ttftMs == 0L) lr.ttftMs = SystemClock.elapsedRealtime() - start
                 val last = lr.blocks.lastOrNull()
@@ -623,7 +762,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val snapshot = stats
             viewModelScope.launch(Dispatchers.IO) { statsStore.save(snapshot) }
         }
-        if (settings.autoRead && !refusal) {
+        if (settings.autoRead && gateway.supportsVoice && !refusal) {
             val text = reply.blocks.filterIsInstance<Block.Text>().joinToString("") { it.text }
             if (text.isNotBlank()) speak(messages.lastOrNull()?.id ?: "", text)
         }
@@ -651,43 +790,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ 模型 / 余额
 
     fun refreshModels(silent: Boolean = false) {
-        if (settings.apiKey.isBlank()) {
-            if (!silent) toast = "请先填写 API Key"
+        if (!hasCredentials) {
+            if (!silent) toast = "请先配置 API Key 或登录 OpenAI"
             return
         }
-        viewModelScope.launch {
+        modelsJob?.cancel()
+        val requestSettings = settings
+        modelsJob = viewModelScope.launch {
             modelsLoading = true
             modelsError = null
             try {
-                val list = api.listModels(settings)
+                val list = api.listModels(requestSettings)
                 if (list.isNotEmpty()) {
                     models = list
                     if (list.none { it.id == settings.model }) {
                         updateSettings { s -> s.copy(model = list.first().id) }
-                    }
-                }
+                    } else updateSettings { it }
+                } else modelsError = "该账号未返回可用的聊天模型"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 modelsError = e.message
                 if (!silent) toast = "获取模型失败：${e.message}"
             } finally {
-                modelsLoading = false
+                if (modelsJob === currentCoroutineContext()[Job]) modelsLoading = false
             }
         }
     }
 
     fun refreshBalance(silent: Boolean = false) {
+        if (!gateway.supportsBalance) {
+            if (!silent) toast = "当前服务不提供余额接口，请前往服务商控制台查看用量"
+            return
+        }
         if (settings.apiKey.isBlank()) {
             if (!silent) toast = "请先填写 API Key"
             return
         }
-        if (!gateway.supportsBalance) {
-            if (!silent) toast = "OpenCode 网关不提供余额接口，请在 Console 查看用量"
-            return
-        }
+        val requestSettings = settings
         viewModelScope.launch {
             balanceLoading = true
             try {
-                balance = api.balance(settings)
+                val result = api.balance(requestSettings)
+                if (settings.apiKey == requestSettings.apiKey && gateway == Gateways.of(requestSettings)) balance = result
             } catch (e: Throwable) {
                 if (!silent) toast = "查询余额失败：${e.message}"
             } finally {
@@ -699,10 +844,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ 附件
 
     fun attach(uris: List<Uri>) {
-        if (!gateway.supportsFiles) {
-            toast = "当前网关不支持文件输入，请切换到 DeepSeek 官方接口"
+        val caps = capabilities
+        if (!caps.fileInput && !caps.imageInput) {
+            toast = "当前模型与网关不支持图片或文件输入"
             return
         }
+        val requestSettings = settings
+        val requestGateway = Gateways.of(requestSettings)
         uris.forEach { uri ->
             viewModelScope.launch(Dispatchers.IO) {
                 val resolver = getApplication<Application>().contentResolver
@@ -720,6 +868,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val mime = resolver.getType(uri) ?: guessMime(name)
                 val isImage = mime.startsWith("image/")
+                if (isImage && !caps.imageInput) {
+                    withContext(Dispatchers.Main) { toast = "当前模型不支持图片输入" }
+                    return@launch
+                }
+                if (!isImage && !caps.fileInput) {
+                    withContext(Dispatchers.Main) { toast = "当前服务仅支持图片输入，暂不支持文档附件" }
+                    return@launch
+                }
                 val local = repo.attachmentFile("${System.currentTimeMillis()}_${name.replace('/', '_')}")
                 val att = Attachment(
                     name = name,
@@ -737,18 +893,61 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     resolver.openInputStream(uri)?.use { input ->
                         local.outputStream().use { output -> input.copyTo(output) }
                     } ?: error("无法读取文件")
-                    val purpose = purposeOf(name, mime)
-                    val id = api.uploadFile(settings, local, mime, purpose)
-                    withContext(Dispatchers.Main) { replacePending(att.id, att.copy(fileId = id, status = "ready")) }
+                    val actualSize = local.length()
+                    if (requestGateway.supportsFiles) {
+                        val purpose = purposeOf(name, mime)
+                        val id = api.uploadFile(requestSettings, local, mime, purpose)
+                        withContext(Dispatchers.Main) {
+                            replacePending(att.id, att.copy(fileId = id, size = actualSize, status = "ready"))
+                        }
+                    } else {
+                        require(mime in setOf("image/png", "image/jpeg", "image/webp", "image/gif")) {
+                            "请选择 PNG、JPEG、WebP 或 GIF 图片"
+                        }
+                        require(actualSize in 1..20L * 1024 * 1024) { "单张输入图片须小于 20 MB" }
+                        withContext(Dispatchers.Main) {
+                            replacePending(att.id, att.copy(size = actualSize, status = "ready"))
+                        }
+                    }
                 } catch (e: Throwable) {
+                    local.delete()
                     withContext(Dispatchers.Main) {
                         replacePending(att.id, att.copy(status = "failed", error = e.message))
                     }
                 } finally {
-                    withContext(Dispatchers.Main) { uploading -= 1 }
+                    withContext(Dispatchers.Main) { uploading = (uploading - 1).coerceAtLeast(0) }
                 }
             }
         }
+    }
+
+    /** 将生成的图片直接载入输入框，开启一轮新的图像精修编辑。 */
+    fun startImageEdit(image: Block.Image) {
+        val file = File(image.localPath)
+        if (!file.isFile) {
+            toast = "原图文件不存在"
+            return
+        }
+        if (!capabilities.imageGeneration && !capabilities.imageInput) {
+            toast = "当前模型不支持图像编辑，请先切换到 OpenAI 模型"
+            return
+        }
+        if (capabilities.imageGeneration && !ModelCapabilities.isImageModel(settings.model) && !settings.generateImages) {
+            updateSettings { it.copy(generateImages = true) }
+        }
+        val ext = file.extension.ifBlank { image.mime.substringAfter('/', "png") }
+        pending.removeAll { it.localPath == file.absolutePath }
+        pending.add(
+            Attachment(
+                name = "edit_${image.id.take(6)}.$ext",
+                mime = image.mime,
+                size = file.length(),
+                localPath = file.absolutePath,
+                isImage = true,
+                status = "ready",
+            )
+        )
+        toast = "已载入图片，输入修改要求即可继续编辑"
     }
 
     private fun replacePending(id: String, att: Attachment) {
@@ -772,6 +971,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         "png" -> "image/png"
         "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"
+        "gif" -> "image/gif"
         "txt", "md", "csv" -> "text/plain"
         "json" -> "application/json"
         "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -797,6 +997,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ 语音
 
     fun speak(messageId: String, text: String) {
+        if (!gateway.supportsVoice) {
+            toast = "当前服务暂未接入语音功能"
+            return
+        }
         if (text.isBlank()) return
         if (settings.apiKey.isBlank()) {
             toast = "请先填写 API Key"
@@ -870,12 +1074,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        cancelOpenAiLogin()
         stopStreaming()
         stopSpeak()
         super.onCleared()
     }
 
     fun transcribe(file: File, onResult: (String) -> Unit) {
+        if (!gateway.supportsVoice) {
+            toast = "当前服务暂未接入语音功能"
+            return
+        }
         if (settings.apiKey.isBlank()) {
             toast = "请先填写 API Key"
             return
@@ -899,6 +1108,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        fun openAiModels(codex: Boolean = false): List<ModelInfo> = listOf(
+            ModelInfo(
+                id = "gpt-5.2",
+                name = "GPT-5.2",
+                efforts = listOf("low", "medium", "high"),
+                defaultEffort = "high",
+                imageInput = true,
+                imageGeneration = true,
+                webSearch = true,
+            ),
+            ModelInfo(
+                id = if (codex) "gpt-image-2" else "gpt-image-2.5-sunburst",
+                name = if (codex) "GPT Image 2" else "GPT Image 2.5 Sunburst",
+                imageInput = true,
+                imageGeneration = true,
+                webSearch = false,
+            ),
+        )
+
         fun defaultModels(): List<ModelInfo> = listOf(
             ModelInfo(
                 id = "deepseek-flash",

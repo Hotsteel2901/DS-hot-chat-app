@@ -88,7 +88,7 @@ fun AboutScreen(onBack: () -> Unit) {
 
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    text = "遵循 DeepSeek 构建 Chatbot 指南打造的第三方原生 Android 客户端。采用极简现代视觉与流畅的流式交互体验，完整支持联网搜索、深度思考、文件解析、阅读链接、语音输入与朗读，并可在三种接口协议间自由切换。",
+                    text = "原生多引擎 Liquid Glass AI 客户端。完整支持 DeepSeek 全家桶 API、OpenAI API 与 ChatGPT / Codex 设备码 OAuth 登录，内置 GPT Image 生图与多轮精修、多模态视觉理解、联网搜索、文件解析、24kHz 流式语音交互，并随提供商与模型能力自动动态显隐。",
                     color = p.dim,
                     fontSize = 13.5.sp,
                     lineHeight = 21.sp,
@@ -107,15 +107,14 @@ fun AboutScreen(onBack: () -> Unit) {
                 InfoCard(
                     title = "能力清单",
                     lines = listOf(
-                        "联网搜索与深度思考搜索（deepseek_web_search）",
-                        "阅读链接（deepseek_read_url）/ 文件解析（PDF、Office、图片）",
-                        "Chat Completions / Responses / Anthropic Messages 自由切换",
-                        "自动获取模型列表，可调思考强度（none / low / high / max）",
-                        "实时余额、Token 用量、首字延迟与生成速度",
-                        "语音输入（ASR）与朗读回答（TTS）",
+                        "多引擎接入：DeepSeek / OpenAI API / ChatGPT OAuth 设备码授权 / OpenCode",
+                        "GPT Image 图像生成与多轮精修：支持全屏双指缩放、保存相册、原生分享与一键重编辑",
+                        "智能动态显隐：思考强度、联网、生图、视觉、文件与语音入口随网关与模型自动适配",
+                        "联网搜索、阅读链接（deepseek_read_url）与多格式文档解析（PDF、Office、图片）",
+                        "Chat Completions / Responses / Anthropic Messages 多协议切换与上下文缓存优化",
                         "完整 Liquid Glass 液态玻璃折射（支持完整/轻量/关闭三档性能调节）",
                         "全能富文本渲染：KaTeX 数学与化学公式、Mermaid/SVG/HTML/Chart/DOT/ASCII 图表与语法高亮",
-                        "会话分支、编辑重发、续写、导入导出",
+                        "会话分支、编辑重发、续写、Markdown / JSON 导入导出与 32ms 流式批处理稳帧",
                     ),
                 )
 

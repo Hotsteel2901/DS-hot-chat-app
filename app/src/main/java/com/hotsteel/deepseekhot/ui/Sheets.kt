@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.hotsteel.deepseekhot.AppViewModel
 import com.hotsteel.deepseekhot.data.ModelInfo
 import com.hotsteel.deepseekhot.data.Protocol
+import com.hotsteel.deepseekhot.net.ModelCapabilities
 import com.hotsteel.deepseekhot.ui.liquid.LocalAmbientBackdrop
 import com.hotsteel.deepseekhot.ui.liquid.liquidGlass
 import com.hotsteel.deepseekhot.ui.theme.LocalPalette
@@ -81,7 +82,7 @@ fun ModelSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text("模型与接口", color = p.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "自动从 /models 获取 · 支持随时切换协议",
+                        "${vm.gateway.label} · 动态获取可用模型",
                         color = p.faint,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(top = 2.dp),
@@ -151,6 +152,7 @@ fun ModelSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 )
             }
 
+            if (vm.capabilities.reasoning) {
             Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SectionLabel("思考强度")
@@ -164,7 +166,8 @@ fun ModelSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             Spacer(Modifier.height(8.dp))
 
             val model = vm.models.firstOrNull { it.id == vm.settings.model }
-            val levels = (listOf("none") + (model?.efforts.orEmpty().ifEmpty { listOf("low", "high", "max") }))
+            val levels = ((if (vm.gateway.isOpenAi) emptyList() else listOf("none")) +
+                (model?.efforts.orEmpty().ifEmpty { listOf("low", "medium", "high") }))
                 .distinct()
             Row(
                 Modifier
@@ -195,11 +198,13 @@ fun ModelSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
             )
+            }
 
+            if (!ModelCapabilities.isImageModel(vm.settings.model)) {
             Spacer(Modifier.height(20.dp))
             SectionLabel("接口格式")
             Spacer(Modifier.height(8.dp))
-            Protocol.entries.forEach { protocol ->
+            vm.gateway.protocols.forEach { protocol ->
                 ProtocolRow(
                     protocol = protocol,
                     selected = protocol == vm.settings.protocol,
@@ -209,11 +214,12 @@ fun ModelSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "切换协议仅影响请求结构，模型、联网与文件能力保持一致；Anthropic 格式支持最完整的服务端工具块。",
+                text = "仅显示当前服务支持的协议；功能入口随提供商与模型能力自动调整。",
                 color = p.faint,
                 fontSize = 11.5.sp,
                 lineHeight = 17.sp,
             )
+            }
         }
     }
 }
@@ -231,9 +237,11 @@ private fun SheetHandle() {
 
 private fun effortHint(level: String): String = when (level) {
     "none" -> "关闭思考，直接作答，响应最快、消耗最低。"
+    "minimal" -> "极少量思考，兼顾指令遵循与极低首字延迟。"
     "low" -> "轻度思考，适合日常问答、翻译与改写。"
-    "high" -> "默认深度思考，兼顾回答质量与思考耗时。"
-    "max" -> "极限思考，模型会投入更多推理步骤，适合复杂编程与数学。"
+    "medium" -> "均衡推理强度，适合日常编程、归纳与多步分析。"
+    "high" -> "深度思考，兼顾回答质量与推理耗时。"
+    "max", "xhigh" -> "最高推理强度，模型会投入更多推理步骤，适合复杂架构与数学。"
     else -> ""
 }
 
@@ -242,9 +250,11 @@ private fun EffortSegment(level: String, selected: Boolean, modifier: Modifier =
     val p = LocalPalette.current
     val label = when (level) {
         "none" -> "关闭"
+        "minimal" -> "极速"
         "low" -> "低"
+        "medium" -> "中"
         "high" -> "高"
-        "max" -> "极限"
+        "max", "xhigh" -> "极限"
         else -> level
     }
     Tappable(
@@ -291,7 +301,15 @@ private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = if (model.id.contains("pro")) "PRO" else "DS",
+                text = when {
+                    ModelCapabilities.isImageModel(model.id) -> "IMG"
+                    model.id.startsWith("gpt-", ignoreCase = true) -> "GPT"
+                    Regex("^o[134](?:-|$)").containsMatchIn(model.id) -> "O"
+                    model.id.contains("pro", ignoreCase = true) -> "PRO"
+                    model.id.contains("reasoner", ignoreCase = true) -> "R1"
+                    model.id.startsWith("deepseek", ignoreCase = true) -> "DS"
+                    else -> model.displayName.filter { it.isLetterOrDigit() }.take(3).uppercase().ifBlank { "AI" }
+                },
                 color = if (selected) Color.White else p.dim,
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.Bold,
@@ -306,9 +324,17 @@ private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) {
                     Spacer(Modifier.width(6.dp))
                     Tag("${Fmt.tokens(it)} 上下文", p.primary)
                 }
+                if (model.supportsEffort) {
+                    Spacer(Modifier.width(5.dp))
+                    Tag("推理", p.primary)
+                }
                 if (model.imageInput) {
                     Spacer(Modifier.width(5.dp))
                     Tag("视觉", p.success)
+                }
+                if (ModelCapabilities.isImageModel(model.id) || model.imageGeneration == true) {
+                    Spacer(Modifier.width(5.dp))
+                    Tag("生图", p.success)
                 }
             }
         }
@@ -391,8 +417,18 @@ fun UsageSheet(vm: AppViewModel, onDismiss: () -> Unit) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("用量与余额", color = p.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    Text("实时余额 · 本地请求统计", color = p.faint, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+                    Text(
+                        if (vm.gateway.supportsBalance) "用量与余额" else "用量与缓存统计",
+                        color = p.text,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        if (vm.gateway.supportsBalance) "实时余额 · 本地请求统计" else "${vm.gateway.label} · 本地请求与缓存统计",
+                        color = p.faint,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
                 }
                 if (vm.gateway.supportsBalance) {
                     Tappable(
@@ -422,47 +458,81 @@ fun UsageSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                     .border(1.dp, p.primary.copy(alpha = 0.25f), heroShape)
                     .padding(18.dp),
             ) {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (balance?.available == true) p.success else p.faint)
-                        )
-                        Spacer(Modifier.width(7.dp))
-                        Text(
-                            when {
-                                !vm.gateway.supportsBalance -> "${vm.gateway.label} · 无余额接口"
-                                balance == null -> "尚未查询余额"
-                                balance.available -> "账户可用"
-                                else -> "账户不可用"
-                            },
-                            color = p.dim,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Spacer(Modifier.weight(1f))
-                        if (balance != null) {
-                            Text(
-                                "更新于 ${Fmt.clock(balance.fetchedAt)}",
-                                color = p.faint,
-                                fontSize = 11.sp,
+                if (vm.gateway.supportsBalance) {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (balance?.available == true) p.success else p.faint)
                             )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                when {
+                                    balance == null -> "尚未查询余额"
+                                    balance.available -> "账户可用"
+                                    else -> "账户不可用"
+                                },
+                                color = p.dim,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            if (balance != null) {
+                                Text(
+                                    "更新于 ${Fmt.clock(balance.fetchedAt)}",
+                                    color = p.faint,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = info?.let { "¥${it.total}" } ?: "—",
+                            color = p.text,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.8).sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                            MiniStat("赠送余额", info?.let { "¥${it.granted}" } ?: "—")
+                            MiniStat("充值余额", info?.let { "¥${it.toppedUp}" } ?: "—")
                         }
                     }
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = info?.let { "¥${it.total}" } ?: "—",
-                        color = p.text,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.8).sp,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                        MiniStat("赠送余额", info?.let { "¥${it.granted}" } ?: "—")
-                        MiniStat("充值余额", info?.let { "¥${it.toppedUp}" } ?: "—")
+                } else {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (vm.hasCredentials) p.success else p.faint)
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                "${vm.gateway.label} · ${if (vm.hasCredentials) "已就绪" else "未配置凭据"}",
+                                color = p.dim,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = vm.openAiAccount?.takeIf { vm.gateway.isCodex } ?: vm.settings.model,
+                            color = p.text,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                            MiniStat("当前模型", vm.settings.model)
+                            MiniStat(
+                                "当前协议",
+                                if (ModelCapabilities.isImageModel(vm.settings.model)) "Images API" else vm.settings.protocol.short,
+                            )
+                        }
                     }
                 }
             }
@@ -477,8 +547,8 @@ fun UsageSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 )
                 StatTile(
                     title = "今日花费",
-                    value = Fmt.money(stats.dayCost),
-                    sub = "按官方价目估算",
+                    value = if (!vm.gateway.isDeepSeek && stats.dayCost <= 0.0) "—" else Fmt.money(stats.dayCost),
+                    sub = if (vm.gateway.isDeepSeek) "按官方价目估算" else "当前服务仅统计 Token",
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -551,8 +621,8 @@ fun UsageSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 )
                 StatTile(
                     title = "累计花费",
-                    value = Fmt.money(stats.cost),
-                    sub = "按官方价目估算",
+                    value = if (!vm.gateway.isDeepSeek && stats.cost <= 0.0) "—" else Fmt.money(stats.cost),
+                    sub = if (vm.gateway.isDeepSeek) "按官方价目估算" else "以服务商账单为准",
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -574,33 +644,41 @@ fun UsageSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                Text(
-                    text = "高峰时段：北京时间工作日 9:00–12:00、14:00–18:00，单价为空闲时段的 2 倍。联网搜索与网页抓取工具调用结果按输入 Token 计费。",
-                    color = p.faint,
-                    fontSize = 11.5.sp,
-                    lineHeight = 17.sp,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
+                if (vm.gateway.isDeepSeek) {
+                    Text(
+                        text = "高峰时段：北京时间工作日 9:00–12:00、14:00–18:00，单价为空闲时段的 2 倍。联网搜索与网页抓取工具调用结果按输入 Token 计费。",
+                        color = p.faint,
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
             }
 
             Spacer(Modifier.height(14.dp))
+            val portalUrl = when {
+                vm.gateway.isCodex -> "https://chatgpt.com/#settings"
+                vm.gateway.isOpenAi -> "https://platform.openai.com/usage"
+                vm.gateway.isOpencode -> "https://opencode.ai/console"
+                else -> "https://platform.deepseek.com/top_up"
+            }
+            val portalLabel = when {
+                vm.gateway.isCodex -> "前往 ChatGPT 查看账号与订阅"
+                vm.gateway.isOpenAi -> "前往 OpenAI Platform 查看用量"
+                vm.gateway.isOpencode -> "前往 OpenCode Console 管理用量"
+                else -> "前往 DeepSeek 开放平台充值"
+            }
             Tappable(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(p.primarySoft)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                onClick = {
-                    Sys.openUrl(
-                        context,
-                        if (vm.gateway.isOpencode) "https://opencode.ai/console"
-                        else "https://platform.deepseek.com/top_up"
-                    )
-                },
+                onClick = { Sys.openUrl(context, portalUrl) },
             ) {
                 Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (vm.gateway.isOpencode) "前往 OpenCode Console 管理用量" else "前往 DeepSeek 开放平台充值",
+                        portalLabel,
                         color = p.primary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,

@@ -459,14 +459,14 @@ fun BookmarksSheet(
                             IconTap(
                                 icon = Icons.Rounded.ContentCopy,
                                 contentDescription = "复制收藏内容",
-                                onClick = { Sys.copy(context, msg.plainText, "已复制收藏内容") },
+                                onClick = { Sys.copy(context, msg.summaryText, "已复制收藏内容") },
                                 size = 28.dp,
                                 iconSize = 15.dp,
                             )
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = msg.plainText.trim(),
+                            text = msg.summaryText.trim(),
                             color = p.text,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,

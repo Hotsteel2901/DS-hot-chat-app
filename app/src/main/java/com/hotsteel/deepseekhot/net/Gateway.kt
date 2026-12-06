@@ -4,6 +4,7 @@
 package com.hotsteel.deepseekhot.net
 
 import com.hotsteel.deepseekhot.data.AppSettings
+import com.hotsteel.deepseekhot.data.AuthMode
 import com.hotsteel.deepseekhot.data.Protocol
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
@@ -28,15 +29,28 @@ data class ApiGateway(
     val lane: OpencodeLane,
     val base: String,
     val consoleStyle: Boolean,
+    val isOpenAi: Boolean = false,
+    val isCodex: Boolean = false,
 ) {
     val isOpencode: Boolean get() = lane != OpencodeLane.NONE
+    val isDeepSeek: Boolean get() = !isCodex && base.toHttpUrlOrNull()?.host == "api.deepseek.com"
 
     /** Files API、余额、语音工具目前由 DeepSeek 官方提供，OpenCode 网关没有对应实现。 */
-    val supportsFiles: Boolean get() = !isOpencode
-    val supportsBalance: Boolean get() = !isOpencode
-    val supportsVoice: Boolean get() = !isOpencode
+    val supportsFiles: Boolean get() = isDeepSeek
+    val supportsBalance: Boolean get() = isDeepSeek
+    val supportsVoice: Boolean get() = isDeepSeek
+    val protocols: List<Protocol> get() = when {
+        isCodex -> listOf(Protocol.RESPONSES)
+        isOpenAi -> listOf(Protocol.RESPONSES, Protocol.CHAT)
+        else -> Protocol.entries
+    }
 
-    val label: String get() = if (isOpencode) lane.label else "DeepSeek 官方"
+    val label: String get() = when {
+        isCodex -> "ChatGPT / Codex"
+        isOpenAi -> "OpenAI API"
+        isOpencode -> lane.label
+        else -> "DeepSeek / 兼容接口"
+    }
 }
 
 object Gateways {
@@ -54,6 +68,13 @@ object Gateways {
         val cleaned = rawBase.trim().trimEnd('/').ifBlank { "https://api.deepseek.com" }
         val url = cleaned.toHttpUrlOrNull() ?: return ApiGateway(OpencodeLane.NONE, cleaned, false)
         val host = url.host.lowercase()
+        if (host == "api.openai.com") {
+            val path = url.encodedPath.trimEnd('/')
+            val suffix = SUFFIXES.firstOrNull { path.endsWith(it) }
+            val rootPath = (if (suffix != null) path.removeSuffix(suffix) else path).ifBlank { "/v1" }
+            val root = url.newBuilder().encodedPath(rootPath).query(null).fragment(null).build().toString().trimEnd('/')
+            return ApiGateway(OpencodeLane.NONE, root, false, isOpenAi = true)
+        }
         if (host != "opencode.ai" && !host.endsWith(".opencode.ai")) {
             return ApiGateway(OpencodeLane.NONE, cleaned, false)
         }
@@ -72,7 +93,10 @@ object Gateways {
         return ApiGateway(lane, root, consoleStyle)
     }
 
-    fun of(settings: AppSettings): ApiGateway = detect(settings.normalizedBase)
+    fun of(settings: AppSettings): ApiGateway =
+        if (settings.authMode == AuthMode.OPENAI_OAUTH) {
+            ApiGateway(OpencodeLane.NONE, "https://chatgpt.com/backend-api/codex", false, isOpenAi = true, isCodex = true)
+        } else detect(settings.normalizedBase)
 }
 
 /** 三种协议在不同网关下的实际 URL。集中在这里，避免各处拼字符串。 */
@@ -80,6 +104,7 @@ object Endpoints {
 
     fun chat(settings: AppSettings): String {
         val g = Gateways.of(settings)
+        require(settings.protocol in g.protocols) { "${g.label} 不支持 ${settings.protocol.label}" }
         if (!g.isOpencode) {
             return when (settings.protocol) {
                 Protocol.CHAT -> "${g.base}/chat/completions"
@@ -104,7 +129,11 @@ object Endpoints {
 
     fun models(settings: AppSettings): String {
         val g = Gateways.of(settings)
-        return if (g.isOpencode && g.consoleStyle) "${g.base}/v1/models" else "${g.base}/models"
+        return when {
+            g.isCodex -> "${g.base}/models?client_version=0.166.0"
+            g.isOpencode && g.consoleStyle -> "${g.base}/v1/models"
+            else -> "${g.base}/models"
+        }
     }
 
     fun balance(settings: AppSettings): String? =

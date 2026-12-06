@@ -4,6 +4,10 @@
 package com.hotsteel.deepseekhot.net
 
 import com.hotsteel.deepseekhot.data.AppSettings
+import com.hotsteel.deepseekhot.data.AuthMode
+import com.hotsteel.deepseekhot.data.OpenAiTokens
+import com.hotsteel.deepseekhot.data.Attachment
+import com.hotsteel.deepseekhot.data.GeneratedImageStore
 import com.hotsteel.deepseekhot.data.Balance
 import com.hotsteel.deepseekhot.data.BalanceInfo
 import com.hotsteel.deepseekhot.data.ModelInfo
@@ -13,7 +17,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Callback
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -28,13 +35,15 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 
 class ApiException(message: String, val status: Int = 0) : Exception(message)
 
 data class Sse(val event: String?, val data: String)
 
-class ApiClient {
+class ApiClient(private val openAiAuth: OpenAiAuth? = null) {
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -81,7 +90,16 @@ class ApiClient {
         settings: AppSettings,
         beta: Boolean = false,
         conversationId: String? = null,
+        oauthTokens: OpenAiTokens? = null,
     ): Map<String, String> = buildMap {
+        if (settings.authMode == AuthMode.OPENAI_OAUTH) {
+            val tokens = requireNotNull(oauthTokens) { "OpenAI OAuth 凭据尚未加载" }
+            put("Authorization", "Bearer ${tokens.accessToken}")
+            put("ChatGPT-Account-Id", tokens.accountId)
+            put("originator", "codex_cli_rs")
+            put("Accept", "application/json")
+            return@buildMap
+        }
         when (settings.protocol) {
             Protocol.ANTHROPIC -> {
                 put("x-api-key", settings.apiKey)
@@ -92,6 +110,34 @@ class ApiClient {
         }
         put("Accept", "application/json")
         putAll(OpencodeSession.headers(settings, conversationId))
+    }
+
+    suspend fun authorizedHeaders(settings: AppSettings, conversationId: String? = null): Map<String, String> =
+        headers(
+            settings,
+            beta = settings.protocol == Protocol.ANTHROPIC,
+            conversationId = conversationId,
+            oauthTokens = if (settings.authMode == AuthMode.OPENAI_OAUTH) {
+                requireNotNull(openAiAuth).credentials()
+            } else null,
+        )
+
+    /** 只在服务器拒绝鉴权且尚未交付任何 SSE 时重试一次，避免重复生成。 */
+    fun chatStream(settings: AppSettings, conversationId: String, payload: String): Flow<Sse> = flow {
+        val url = Endpoints.chat(settings)
+        val authHeaders = authorizedHeaders(settings, conversationId)
+        var received = false
+        try {
+            stream(url, authHeaders, payload).collect {
+                received = true
+                emit(it)
+            }
+        } catch (e: ApiException) {
+            if (settings.authMode != AuthMode.OPENAI_OAUTH || e.status != 401 || received) throw e
+            val rejected = authHeaders.getValue("Authorization").removePrefix("Bearer ")
+            val fresh = requireNotNull(openAiAuth).credentials(rejected)
+            emitAll(stream(url, headers(settings, conversationId = conversationId, oauthTokens = fresh), payload))
+        }
     }
 
     private fun errorMessage(body: String, status: Int): String {
@@ -114,12 +160,24 @@ class ApiClient {
     }
 
     suspend fun listModels(settings: AppSettings): List<ModelInfo> = withContext(Dispatchers.IO) {
+        val authHeaders = authorizedHeaders(settings)
         val req = Request.Builder()
             .url(Endpoints.models(settings))
             .get()
-            .apply { headers(settings).forEach { (k, v) -> addHeader(k, v) } }
+            .apply { authHeaders.forEach { (k, v) -> addHeader(k, v) } }
             .build()
-        val text = execute(req)
+        val text = try {
+            execute(req)
+        } catch (e: ApiException) {
+            if (settings.authMode != AuthMode.OPENAI_OAUTH || e.status != 401) throw e
+            val rejected = authHeaders.getValue("Authorization").removePrefix("Bearer ")
+            val fresh = requireNotNull(openAiAuth).credentials(rejected)
+            execute(req.newBuilder().apply {
+                headers(settings, oauthTokens = fresh).forEach { (k, v) -> header(k, v) }
+            }.build())
+        }
+        val gateway = Gateways.of(settings)
+        if (gateway.isOpenAi) return@withContext OpenAiRequests.models(JSONObject(text), gateway.isCodex)
         val arr = JSONObject(text).optJSONArray("data") ?: JSONArray()
         val result = mutableListOf<ModelInfo>()
         for (i in 0 until arr.length()) {
@@ -155,9 +213,87 @@ class ApiClient {
         result
     }
 
+    suspend fun generateImages(settings: AppSettings, prompt: String, images: List<Attachment>): JSONObject =
+        withContext(Dispatchers.IO) {
+            val gateway = Gateways.of(settings)
+            require(gateway.isOpenAi) { "当前服务不支持 GPT 生图" }
+            val model = ModelCapabilities.effectiveImageModel(settings)
+            require(ModelCapabilities.isImageModel(model)) { "请选择有效的 GPT Image 模型" }
+            val editing = images.isNotEmpty()
+            val url = "${gateway.base}/images/${if (editing) "edits" else "generations"}"
+            val body = if (editing && !gateway.isCodex) {
+                val partName = if (images.size == 1) "image" else "image[]"
+                MultipartBody.Builder().setType(MultipartBody.FORM)
+                    .addFormDataPart("model", model)
+                    .addFormDataPart("prompt", prompt)
+                    .addFormDataPart("n", "1")
+                    .apply {
+                        if (settings.imageSize != "auto") addFormDataPart("size", settings.imageSize)
+                        if (settings.imageQuality != "auto") addFormDataPart("quality", settings.imageQuality)
+                        images.forEach { image ->
+                            val file = File(requireNotNull(image.localPath) { "输入图片已丢失，请重新选择" })
+                            require(file.isFile && file.length() in 1..20L * 1024 * 1024) { "单张输入图片须小于 20 MB" }
+                            addFormDataPart(partName, file.name, file.asRequestBody(image.mime.toMediaType()))
+                        }
+                    }.build()
+            } else {
+                JSONObject().put("model", model).put("prompt", prompt).put("n", 1)
+                    .apply {
+                        if (settings.imageSize != "auto") put("size", settings.imageSize)
+                        if (settings.imageQuality != "auto") put("quality", settings.imageQuality)
+                        if (editing) put("images", JSONArray().apply {
+                            images.forEach { image ->
+                                val data = GeneratedImageStore.dataUrl(File(requireNotNull(image.localPath)), image.mime)
+                                put(JSONObject().put("image_url", data))
+                            }
+                        })
+                    }.toString().toRequestBody(jsonMedia)
+            }
+            val authHeaders = authorizedHeaders(settings)
+            val request = Request.Builder().url(url).post(body).apply {
+                authHeaders.forEach { (key, value) -> header(key, value) }
+            }.build()
+            val text = try {
+                executeImage(request)
+            } catch (e: ApiException) {
+                if (settings.authMode != AuthMode.OPENAI_OAUTH || e.status != 401) throw e
+                val rejected = authHeaders.getValue("Authorization").removePrefix("Bearer ")
+                val fresh = requireNotNull(openAiAuth).credentials(rejected)
+                executeImage(request.newBuilder().apply {
+                    headers(settings, oauthTokens = fresh).forEach { (key, value) -> header(key, value) }
+                }.build())
+            }
+            JSONObject(text)
+        }
+
+    private suspend fun executeImage(request: Request): String {
+        val call = client.newBuilder().readTimeout(5, TimeUnit.MINUTES).callTimeout(5, TimeUnit.MINUTES)
+            .build().newCall(request)
+        activeCall = call
+        try {
+            return suspendCancellableCoroutine { continuation ->
+                continuation.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                    override fun onResponse(call: Call, response: Response) {
+                        continuation.resumeWith(runCatching {
+                            response.use {
+                                val text = it.body?.string().orEmpty()
+                                if (!it.isSuccessful) throw ApiException(errorMessage(text, it.code), it.code)
+                                text
+                            }
+                        })
+                    }
+                })
+            }
+        } finally {
+            if (activeCall === call) activeCall = null
+        }
+    }
+
     suspend fun balance(settings: AppSettings): Balance = withContext(Dispatchers.IO) {
         val url = Endpoints.balance(settings)
-            ?: throw ApiException("当前网关不提供余额接口，请在 OpenCode Console 查看用量")
+            ?: throw ApiException("当前服务不提供余额接口，请前往服务商控制台查看用量")
         val req = Request.Builder()
             .url(url)
             .get()

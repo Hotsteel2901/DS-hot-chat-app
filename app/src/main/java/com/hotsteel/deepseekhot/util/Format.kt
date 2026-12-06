@@ -5,13 +5,19 @@ package com.hotsteel.deepseekhot.util
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import com.hotsteel.deepseekhot.data.Block
 import com.hotsteel.deepseekhot.data.Conversation
 import com.hotsteel.deepseekhot.data.Usage
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -111,6 +117,7 @@ object Pricing {
 
     /** 按官方价目表估算，单位：元 / 百万 token。 */
     fun estimate(model: String, usage: Usage, at: Long = System.currentTimeMillis()): Double {
+        if (!model.startsWith("deepseek", ignoreCase = true)) return 0.0
         val peak = isPeak(at)
         val pro = model.contains("pro")
         val cachePrice = if (pro) (if (peak) 0.30 else 0.15) else (if (peak) 0.04 else 0.02)
@@ -123,6 +130,7 @@ object Pricing {
 
     /** 计算本次请求因上下文硬盘缓存命中而直接节省的费用（元）。 */
     fun savedByCache(model: String, usage: Usage, at: Long = System.currentTimeMillis()): Double {
+        if (!model.startsWith("deepseek", ignoreCase = true)) return 0.0
         val cached = usage.cached.coerceAtMost(usage.input)
         if (cached <= 0) return 0.0
         val peak = isPeak(at)
@@ -132,7 +140,9 @@ object Pricing {
         return cached * (inputPrice - cachePrice) / 1_000_000.0
     }
 
-    fun priceLabel(model: String): String = if (model.contains("pro")) {
+    fun priceLabel(model: String): String = if (!model.startsWith("deepseek", ignoreCase = true)) {
+        "当前模型仅统计 token；费用及订阅额度请以服务商账单为准"
+    } else if (model.contains("pro")) {
         "Pro · 缓存命中 ¥0.15/0.30 · 未命中 ¥4.5/9 · 输出 ¥13.5/27（每百万）"
     } else {
         "Flash · 缓存命中 ¥0.02/0.04 · 未命中 ¥1/2 · 输出 ¥4/8（每百万）"
@@ -154,7 +164,15 @@ object MarkdownExporter {
                 appendLine()
             } else {
                 val reply = msg.reply ?: return@forEach
-                appendLine("## DeepSeek${reply.model?.let { "（$it）" }.orEmpty()}")
+                val modelId = reply.model.orEmpty()
+                val roleTitle = when {
+                    modelId.startsWith("gpt-", ignoreCase = true) || Regex("^o[134](?:-|$)").containsMatchIn(modelId) ->
+                        "OpenAI（$modelId）"
+                    modelId.isNotBlank() && !modelId.startsWith("deepseek", ignoreCase = true) ->
+                        "AI（$modelId）"
+                    else -> "DeepSeek${modelId.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()}"
+                }
+                appendLine("## $roleTitle")
                 appendLine()
                 if (includeThinking) {
                     val thinking = reply.blocks.filterIsInstance<Block.Thinking>()
@@ -173,6 +191,14 @@ object MarkdownExporter {
                     .joinToString("\n\n") { it.text.trim() }.trim()
                 if (body.isNotEmpty()) {
                     appendLine(body)
+                    appendLine()
+                }
+                val images = reply.blocks.filterIsInstance<Block.Image>()
+                if (images.isNotEmpty()) {
+                    images.forEachIndexed { idx, img ->
+                        val desc = img.prompt.ifBlank { "生成图像 ${idx + 1}" }
+                        appendLine("> [生成图像] $desc（`${File(img.localPath).name}`）")
+                    }
                     appendLine()
                 }
                 val citations = reply.blocks.filterIsInstance<Block.Text>()
@@ -209,6 +235,66 @@ object Sys {
         }
         runCatching {
             context.startActivity(Intent.createChooser(intent, "分享").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    fun shareImage(context: Context, file: File, mime: String = "image/png") {
+        if (!file.isFile) {
+            Toast.makeText(context, "图片文件不存在", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime.ifBlank { "image/png" }
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("generated-image", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(
+                Intent.createChooser(intent, "分享图片").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            Toast.makeText(context, "分享失败：${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun saveImageToGallery(context: Context, file: File, mime: String = "image/png"): Boolean {
+        if (!file.isFile) {
+            Toast.makeText(context, "图片文件不存在", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val ext = file.extension.ifBlank { mime.substringAfter('/', "png") }
+        val displayName = "DeepSeekHot_${System.currentTimeMillis()}.$ext"
+        return runCatching {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, mime.ifBlank { "image/png" })
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/DeepSeekHot")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("无法写入系统相册")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("无法打开相册输出流")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                    resolver.update(uri, done, null, null)
+                }
+            } catch (e: Throwable) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+            Toast.makeText(context, "已保存到相册 Pictures/DeepSeekHot", Toast.LENGTH_SHORT).show()
+            true
+        }.getOrElse {
+            Toast.makeText(context, "保存失败：${it.message}", Toast.LENGTH_SHORT).show()
+            false
         }
     }
 }

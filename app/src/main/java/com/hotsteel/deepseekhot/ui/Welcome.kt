@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.NorthEast
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
@@ -51,27 +52,50 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.hotsteel.deepseekhot.data.AuthMode
 import com.hotsteel.deepseekhot.ui.liquid.LocalAmbientBackdrop
 import com.hotsteel.deepseekhot.ui.liquid.liquidGlass
 import com.hotsteel.deepseekhot.ui.theme.LocalPalette
 import com.hotsteel.deepseekhot.util.Fmt
 import kotlinx.coroutines.delay
 
-private data class Suggestion(val icon: ImageVector, val title: String, val prompt: String)
+private data class Suggestion(
+    val icon: ImageVector,
+    val title: String,
+    val prompt: String,
+    val enableImageGen: Boolean = false,
+)
 
-private val suggestions = listOf(
+private val deepSeekSuggestions = listOf(
     Suggestion(Icons.Rounded.Public, "DeepSeek V4.1 有什么新变化？", "DeepSeek V4.1 有什么新变化？帮我总结最近的更新"),
     Suggestion(Icons.Rounded.Lightbulb, "用三个类比解释量子纠缠", "用三个类比向高中生解释量子纠缠"),
     Suggestion(Icons.Rounded.Description, "总结一份文档的要点", "帮我总结一份文档的要点：先说明结构，再列出三个关键结论"),
     Suggestion(Icons.Rounded.Terminal, "写一个带超时重试的协程请求", "用 Kotlin 写一个带超时重试的协程请求示例"),
 )
 
-/** 空会话页：品牌标识 + 问候 + 示例问题，内容超出时可滚动（横屏、弹出键盘时不会被截断）。 */
+private val openAiSuggestions = listOf(
+    Suggestion(
+        Icons.Rounded.Palette,
+        "绘制赛博朋克玻璃微缩景观",
+        "生成一张超高清微缩景观摄影：透明液态玻璃球内的未来霓虹城市，雨夜反射，电影级体积光",
+        enableImageGen = true,
+    ),
+    Suggestion(Icons.Rounded.Terminal, "设计高并发协程流式状态机", "用 Kotlin 2.4 设计一个可取消、支持背压与重试的 SSE 流式解析状态机"),
+    Suggestion(Icons.Rounded.Lightbulb, "推导麦克斯韦方程组并用图表可视化", "推导麦克斯韦方程组的微分与积分形式，并给出 Mermaid 结构关系图"),
+    Suggestion(Icons.Rounded.Public, "检索并对比最新前端渲染架构演进", "帮我搜索并梳理近期主流前端与跨端渲染架构的核心演进对比"),
+)
+
+/** 空会话页：品牌标识 + 问候 + 示例问题，随提供商与模型能力动态切换。 */
 @Composable
 fun Welcome(
     hasKey: Boolean,
-    onPick: (String) -> Unit,
+    onPick: (String, Boolean) -> Unit,
     onSettings: () -> Unit,
+    isOpenAi: Boolean = false,
+    isCodex: Boolean = false,
+    authMode: AuthMode = AuthMode.API_KEY,
+    imageGenEnabled: Boolean = false,
+    supportsImageGen: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val p = LocalPalette.current
@@ -79,6 +103,23 @@ fun Welcome(
     LaunchedEffect(Unit) {
         delay(30)
         shown = true
+    }
+    val items = remember(isOpenAi, supportsImageGen) {
+        if (isOpenAi) {
+            if (supportsImageGen) openAiSuggestions else openAiSuggestions.drop(1)
+        } else deepSeekSuggestions
+    }
+    val assistantTitle = when {
+        imageGenEnabled -> "${Fmt.greeting()}，开启 GPT 图像创作"
+        isCodex -> "${Fmt.greeting()}，已连接 ChatGPT"
+        isOpenAi -> "${Fmt.greeting()}，我是 OpenAI 助手"
+        else -> "${Fmt.greeting()}，我是 DeepSeek"
+    }
+    val assistantDesc = when {
+        imageGenEnabled -> "直接输入画面描述生成高精细度图像，或点击左下角添加图片进行局部与风格精修。"
+        isOpenAi && supportsImageGen -> "支持 GPT 深度推理、联网搜索、多模态视觉理解与一键切换 GPT Image 生图精修。"
+        isOpenAi -> "支持多轮推理、代码构建与多模态理解，功能入口随当前模型自动匹配。"
+        else -> "我可以帮你联网搜索、深度推理、写作、读网页与解析文档，请把任务交给我吧～"
     }
 
     BoxWithConstraints(modifier) {
@@ -103,10 +144,10 @@ fun Welcome(
                 enter = fadeIn(tween(420)) + slideInVertically(tween(420)) { it / 4 },
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    BrandMark(52.dp)
+                    BrandMark(56.dp)
                     Spacer(Modifier.height(18.dp))
                     Text(
-                        text = "${Fmt.greeting()}，我是 DeepSeek",
+                        text = assistantTitle,
                         color = p.text,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -115,7 +156,7 @@ fun Welcome(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "我可以帮你搜索、答疑、写作、读文件，请把你的任务交给我吧～",
+                        text = assistantDesc,
                         color = p.dim,
                         fontSize = 14.sp,
                         lineHeight = 21.sp,
@@ -127,20 +168,20 @@ fun Welcome(
             if (!hasKey) {
                 Spacer(Modifier.height(22.dp))
                 AnimatedVisibility(visible = shown, enter = fadeIn(tween(400, delayMillis = 120))) {
-                    KeyBanner(onSettings)
+                    KeyBanner(authMode = authMode, onSettings = onSettings)
                 }
             }
 
             Spacer(Modifier.height(28.dp))
 
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                suggestions.forEachIndexed { index, item ->
+                items.forEachIndexed { index, item ->
                     AnimatedVisibility(
                         visible = shown,
                         enter = fadeIn(tween(360, delayMillis = 140 + index * 60)) +
                             slideInVertically(tween(380, delayMillis = 140 + index * 60)) { it / 2 },
                     ) {
-                        SuggestionRow(item) { onPick(item.prompt) }
+                        SuggestionRow(item) { onPick(item.prompt, item.enableImageGen) }
                     }
                 }
             }
@@ -150,8 +191,14 @@ fun Welcome(
 }
 
 @Composable
-private fun KeyBanner(onSettings: () -> Unit) {
+private fun KeyBanner(authMode: AuthMode, onSettings: () -> Unit) {
     val p = LocalPalette.current
+    val title = if (authMode == AuthMode.OPENAI_OAUTH) "尚未登录 OpenAI" else "尚未配置接口凭据"
+    val subtitle = if (authMode == AuthMode.OPENAI_OAUTH) {
+        "前往设置完成 ChatGPT 设备码授权后即可开始对话与生图"
+    } else {
+        "前往设置填入 DeepSeek / OpenAI API Key，或切换 OpenAI OAuth 登录"
+    }
     Tappable(
         Modifier
             .fillMaxWidth()
@@ -178,9 +225,9 @@ private fun KeyBanner(onSettings: () -> Unit) {
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text("尚未配置 API Key", color = p.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(title, color = p.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "前往设置填入 API Key 后即可开始对话",
+                    subtitle,
                     color = p.dim,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,

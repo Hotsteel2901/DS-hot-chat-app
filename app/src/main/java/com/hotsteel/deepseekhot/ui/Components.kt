@@ -78,24 +78,41 @@ fun AppBackground(
     Box(modifier = modifier.background(bg), content = content)
 }
 
-/** 品牌标识：全新深海极夜渐变圆底 + 跃动鲸尾极光脉冲图腾。 */
+/** 品牌标识：曜石极夜流光圆角方舱 + 液态棱镜双擎聚变星核。 */
 @Composable
 fun BrandMark(size: Dp = 28.dp, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(percent = 30)
     Box(
         modifier
             .size(size)
-            .clip(CircleShape)
+            .clip(shape)
             .background(
                 Brush.linearGradient(
-                    listOf(Color(0xFF1D358C), Color(0xFF2E54DF), BrandBlue, Color(0xFF6E8BFF))
+                    colors = listOf(
+                        Color(0xFF070B18),
+                        Color(0xFF0E1B3D),
+                        Color(0xFF1D3A7A),
+                        Color(0xFF3B2F8F),
+                    ),
                 )
+            )
+            .border(
+                width = (size.value * 0.035f).coerceIn(0.75f, 1.8f).dp,
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color(0x99E0F2FE),
+                        Color(0x4438BDF8),
+                        Color(0x77C4B5FD),
+                    ),
+                ),
+                shape = shape,
             ),
         contentAlignment = Alignment.Center,
     ) {
         Image(
             painter = painterResource(R.drawable.ic_launcher_foreground),
             contentDescription = null,
-            modifier = Modifier.requiredSize(size * 1.42f),
+            modifier = Modifier.requiredSize(size * 1.46f),
         )
     }
 }

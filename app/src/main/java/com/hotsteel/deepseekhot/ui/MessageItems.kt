@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,8 +25,10 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -38,14 +41,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
@@ -55,11 +62,13 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,6 +76,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -74,6 +87,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.hotsteel.deepseekhot.data.Attachment
 import com.hotsteel.deepseekhot.data.Block
@@ -257,6 +272,8 @@ fun AssistantMessageItem(
     versions: Int,
     activeVersion: Int,
     speaking: Boolean,
+    allowSpeak: Boolean = true,
+    allowReasoningHint: Boolean = true,
     starred: Boolean = false,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
@@ -266,12 +283,16 @@ fun AssistantMessageItem(
     onToggleStar: (() -> Unit)? = null,
     onFork: (() -> Unit)? = null,
     onShare: (() -> Unit)? = null,
+    onEditImage: ((Block.Image) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val p = LocalPalette.current
     val context = LocalContext.current
     val text = remember(blocks) {
         blocks.filterIsInstance<Block.Text>().joinToString("") { it.text }
+    }
+    val firstImage = remember(blocks) {
+        blocks.filterIsInstance<Block.Image>().firstOrNull()
     }
     var copied by remember { mutableStateOf(false) }
 
@@ -322,10 +343,11 @@ fun AssistantMessageItem(
                 }
 
                 is Block.Refusal -> RefusalCard(block.text)
+                is Block.Image -> GeneratedImageCard(block, onEdit = onEditImage)
             }
         }
 
-        if (streaming && blocks.none { it is Block.Text } && blocks.none { it is Block.Thinking } && blocks.none { it is Block.Tool }) {
+        if (streaming && blocks.none { it is Block.Text || it is Block.Thinking || it is Block.Tool || it is Block.Image }) {
             Row(
                 Modifier
                     .padding(vertical = 4.dp)
@@ -336,7 +358,7 @@ fun AssistantMessageItem(
             ) {
                 TypingDots(size = 5.dp)
                 Spacer(Modifier.width(9.dp))
-                Text("正在思考…", color = p.dim, fontSize = 13.sp)
+                Text(if (allowReasoningHint) "正在思考…" else "正在响应…", color = p.dim, fontSize = 13.sp)
             }
         }
 
@@ -344,33 +366,37 @@ fun AssistantMessageItem(
             ErrorCard(error, onRetry = if (isLast) onRegenerate else null)
         }
 
-        if (!streaming && text.isNotBlank()) {
+        if (!streaming && (text.isNotBlank() || firstImage != null)) {
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                MessageActionIcon(
-                    icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    label = if (copied) "已复制" else "复制",
-                    active = copied,
-                    activeColor = p.success,
-                    onClick = {
-                        onCopy()
-                        copied = true
-                    },
-                )
-                MessageActionIcon(
-                    icon = if (speaking) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
-                    label = if (speaking) "停止朗读" else "朗读",
-                    active = speaking,
-                    onClick = onSpeak,
-                )
+                if (text.isNotBlank()) {
+                    MessageActionIcon(
+                        icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        label = if (copied) "已复制" else "复制",
+                        active = copied,
+                        activeColor = p.success,
+                        onClick = {
+                            onCopy()
+                            copied = true
+                        },
+                    )
+                }
+                if (allowSpeak && text.isNotBlank()) {
+                    MessageActionIcon(
+                        icon = if (speaking) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
+                        label = if (speaking) "停止朗读" else "朗读",
+                        active = speaking,
+                        onClick = onSpeak,
+                    )
+                }
                 if (isLast) {
                     MessageActionIcon(Icons.Rounded.Refresh, "重新生成", onRegenerate)
                 }
-                if (stopReason == "max_tokens" || status == "stopped") {
+                if (text.isNotBlank() && (stopReason == "max_tokens" || stopReason == "length" || status == "stopped")) {
                     MessageActionIcon(Icons.Rounded.PlayArrow, "继续生成", onContinue)
                 }
                 if (onToggleStar != null) {
@@ -386,10 +412,17 @@ fun AssistantMessageItem(
                     MessageActionIcon(Icons.Rounded.CallSplit, "从此处分叉新会话", onFork)
                 }
                 if (onShare != null) {
-                    MessageActionIcon(Icons.Rounded.Share, "分享回答", onShare)
+                    MessageActionIcon(
+                        Icons.Rounded.Share,
+                        "分享回答",
+                        onClick = {
+                            if (text.isNotBlank()) onShare()
+                            else if (firstImage != null) Sys.shareImage(context, File(firstImage.localPath), firstImage.mime)
+                        },
+                    )
                 }
                 Spacer(Modifier.weight(1f))
-                if (usage != null) {
+                if (usage != null && (usage.input > 0 || usage.output > 0)) {
                     UsageLine(usage, ttftMs, latencyMs)
                 }
             }
@@ -554,35 +587,209 @@ private fun ThinkingCard(block: Block.Thinking, streaming: Boolean) {
 }
 
 @Composable
+private fun GeneratedImageCard(
+    block: Block.Image,
+    onEdit: ((Block.Image) -> Unit)? = null,
+) {
+    val p = LocalPalette.current
+    val context = LocalContext.current
+    val file = remember(block.localPath) { File(block.localPath) }
+    var zoom by remember { mutableStateOf(false) }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .liquidGlass(
+                backdrop = LocalAmbientBackdrop.current,
+                cornerRadius = 18.dp,
+                blurRadius = 12.dp,
+                refractionHeight = 10.dp,
+                refractionAmount = 16.dp,
+            )
+            .padding(10.dp),
+    ) {
+        AsyncImage(
+            model = file,
+            contentDescription = block.prompt.ifBlank { "AI 生成图片" },
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 180.dp, max = 380.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(p.surfaceAlt.copy(alpha = 0.5f))
+                .clickable { zoom = true },
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Tag(block.mime.substringAfter('/', "png").uppercase(), p.primary)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = block.prompt.ifBlank { "点击图片全屏双指缩放" },
+                color = p.dim,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconTap(
+                Icons.Rounded.ZoomIn,
+                "全屏放大",
+                onClick = { zoom = true },
+                tint = p.dim,
+                size = 32.dp,
+                iconSize = 17.dp,
+            )
+            IconTap(
+                Icons.Rounded.Download,
+                "保存到相册",
+                onClick = { Sys.saveImageToGallery(context, file, block.mime) },
+                tint = p.dim,
+                size = 32.dp,
+                iconSize = 17.dp,
+            )
+            IconTap(
+                Icons.Rounded.Share,
+                "分享图片",
+                onClick = { Sys.shareImage(context, file, block.mime) },
+                tint = p.dim,
+                size = 32.dp,
+                iconSize = 16.dp,
+            )
+            if (onEdit != null) {
+                Tappable(
+                    Modifier
+                        .padding(start = 4.dp)
+                        .clip(CircleShape)
+                        .background(p.primarySoft)
+                        .border(1.dp, p.primary.copy(alpha = 0.35f), CircleShape)
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    onClick = { onEdit(block) },
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.AutoFixHigh, null, tint = p.primary, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("精修", color = p.primary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+
+    if (zoom) {
+        var scale by remember { mutableFloatStateOf(1f) }
+        var offset by remember { mutableStateOf(Offset.Zero) }
+        Dialog(
+            onDismissRequest = { zoom = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.94f))
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoomChange, _ ->
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                            scale = nextScale
+                            offset = if (nextScale <= 1.02f) Offset.Zero else offset + pan
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                AsyncImage(
+                    model = file,
+                    contentDescription = block.prompt.ifBlank { "放大查看图片" },
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                )
+                Row(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    IconTap(
+                        Icons.Rounded.Download,
+                        "保存到相册",
+                        onClick = { Sys.saveImageToGallery(context, file, block.mime) },
+                        tint = Color.White,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f)),
+                    )
+                    IconTap(
+                        Icons.Rounded.Share,
+                        "分享图片",
+                        onClick = { Sys.shareImage(context, file, block.mime) },
+                        tint = Color.White,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f)),
+                    )
+                    IconTap(
+                        Icons.Rounded.Close,
+                        "关闭预览",
+                        onClick = { zoom = false },
+                        tint = Color.White,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ToolCard(block: Block.Tool) {
     val p = LocalPalette.current
     var expanded by remember(block.id) { mutableStateOf(false) }
     val running = block.status == "running"
     val isLink = block.kind == "read_link" || block.action == "read_link"
-    val isImage = block.kind.contains("image")
+    val isImageGen = block.kind == "image_generation"
+    val isImage = !isImageGen && block.kind.contains("image")
+    val canExpand = !running && (block.sources.isNotEmpty() || (!isImageGen && (block.queries.isNotEmpty() || block.url != null)))
     val title = when {
+        running && isImageGen -> if (block.action == "edit") "正在精修图像" else "正在绘制图像"
         running && isLink -> "正在阅读网页"
         running && isImage -> "正在搜索图片"
         running -> "正在联网搜索"
+        isImageGen -> if (block.action == "edit") "已完成图像编辑" else "已完成图像生成"
         isLink -> "已阅读网页"
         isImage -> "图片搜索"
         block.sources.isNotEmpty() -> "已搜索到 ${block.sources.size} 个网页"
         else -> "已联网搜索"
     }
     val subtitle = when {
+        running && isImageGen -> block.queries.firstOrNull() ?: "GPT Image 正在生成高分辨率图像…"
         running -> block.queries.firstOrNull() ?: block.url ?: "请稍候…"
         block.error != null -> "失败 · ${block.error}"
+        isImageGen -> block.queries.firstOrNull() ?: "可放大查看、保存到相册、分享或一键精修"
         isLink -> block.url?.substringAfter("://")?.take(48) ?: "已获取网页内容"
         block.queries.isNotEmpty() -> block.queries.joinToString(" · ")
         block.sources.isEmpty() -> "未找到相关结果"
         else -> ""
     }
     val icon = when {
+        isImageGen -> Icons.Rounded.Palette
         isLink -> Icons.Rounded.Link
         isImage -> Icons.Rounded.ImageSearch
         else -> Icons.Rounded.TravelExplore
     }
-    val shape = RoundedCornerShape(14.dp)
 
     Column(
         Modifier
@@ -595,7 +802,7 @@ private fun ToolCard(block: Block.Tool) {
                 refractionHeight = 10.dp,
                 refractionAmount = 16.dp,
             )
-            .clickable { expanded = !expanded }
+            .then(if (canExpand) Modifier.clickable { expanded = !expanded } else Modifier)
             .padding(horizontal = 12.dp, vertical = 10.dp)
             .animateContentSize(),
     ) {
@@ -630,7 +837,7 @@ private fun ToolCard(block: Block.Tool) {
             }
             if (running) {
                 TypingDots(size = 4.5.dp, color = p.primary)
-            } else {
+            } else if (canExpand) {
                 val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(200), label = "tool-rot")
                 Icon(
                     Icons.Rounded.ExpandMore,

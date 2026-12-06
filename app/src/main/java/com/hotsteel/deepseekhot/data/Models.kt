@@ -149,6 +149,15 @@ sealed class Block {
     @Serializable
     @SerialName("refusal")
     data class Refusal(val text: String = "") : Block()
+
+    @Serializable
+    @SerialName("image")
+    data class Image(
+        val id: String = UUID.randomUUID().toString(),
+        val localPath: String,
+        val mime: String = "image/png",
+        val prompt: String = "",
+    ) : Block()
 }
 
 @Serializable
@@ -216,6 +225,13 @@ data class ChatMsg(
     val plainText: String
         get() = if (role == "user") text
         else reply?.blocks?.filterIsInstance<Block.Text>()?.joinToString("") { it.text }.orEmpty()
+
+    val summaryText: String
+        get() = plainText.ifBlank {
+            reply?.blocks?.filterIsInstance<Block.Image>()?.firstOrNull()?.let { img ->
+                if (img.prompt.isNotBlank()) "[生成图片] ${img.prompt}" else "[生成图片]"
+            }.orEmpty()
+        }
 }
 
 @Serializable
@@ -239,6 +255,8 @@ data class ModelInfo(
     val efforts: List<String> = emptyList(),
     val defaultEffort: String? = null,
     val imageInput: Boolean = false,
+    val imageGeneration: Boolean? = null,
+    val webSearch: Boolean? = null,
 ) {
     val displayName: String get() = name.ifBlank { id }
     val supportsEffort: Boolean get() = efforts.isNotEmpty()
@@ -281,8 +299,22 @@ data class UsageStats(
         get() = if (dayInputTokens > 0) (dayCachedTokens.toFloat() / dayInputTokens.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
+enum class AuthMode(val label: String) {
+    API_KEY("API Key"),
+    OPENAI_OAUTH("OpenAI OAuth");
+
+    companion object {
+        fun of(value: String?): AuthMode = entries.firstOrNull { it.name == value } ?: API_KEY
+    }
+}
+
 data class AppSettings(
     val apiKey: String = "",
+    val authMode: AuthMode = AuthMode.API_KEY,
+    val generateImages: Boolean = false,
+    val imageModel: String = "",
+    val imageSize: String = "auto",
+    val imageQuality: String = "auto",
     val baseUrl: String = "https://api.deepseek.com",
     val protocol: Protocol = Protocol.ANTHROPIC,
     val model: String = "deepseek-flash",

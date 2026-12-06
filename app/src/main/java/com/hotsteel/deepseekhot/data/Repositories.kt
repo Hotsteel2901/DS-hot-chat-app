@@ -21,6 +21,11 @@ private val Context.settingsDataStore by preferencesDataStore(name = "deepseek_h
 
 private object K {
     val apiKey = stringPreferencesKey("api_key")
+    val authMode = stringPreferencesKey("auth_mode")
+    val generateImages = booleanPreferencesKey("generate_images")
+    val imageModel = stringPreferencesKey("image_model")
+    val imageSize = stringPreferencesKey("image_size")
+    val imageQuality = stringPreferencesKey("image_quality")
     val baseUrl = stringPreferencesKey("base_url")
     val protocol = stringPreferencesKey("protocol")
     val model = stringPreferencesKey("model")
@@ -52,6 +57,11 @@ class SettingsStore(private val context: Context) {
         val defaults = AppSettings()
         AppSettings(
             apiKey = p[K.apiKey] ?: defaults.apiKey,
+            authMode = AuthMode.of(p[K.authMode]),
+            generateImages = p[K.generateImages] ?: defaults.generateImages,
+            imageModel = p[K.imageModel] ?: defaults.imageModel,
+            imageSize = p[K.imageSize] ?: defaults.imageSize,
+            imageQuality = p[K.imageQuality] ?: defaults.imageQuality,
             baseUrl = p[K.baseUrl] ?: defaults.baseUrl,
             protocol = Protocol.of(p[K.protocol]),
             model = p[K.model] ?: defaults.model,
@@ -81,6 +91,11 @@ class SettingsStore(private val context: Context) {
     suspend fun save(s: AppSettings) {
         context.settingsDataStore.edit { p ->
             p[K.apiKey] = s.apiKey
+            p[K.authMode] = s.authMode.name
+            p[K.generateImages] = s.generateImages
+            p[K.imageModel] = s.imageModel
+            p[K.imageSize] = s.imageSize
+            p[K.imageQuality] = s.imageQuality
             p[K.baseUrl] = s.baseUrl
             p[K.protocol] = s.protocol.key
             p[K.model] = s.model

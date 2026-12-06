@@ -63,6 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hotsteel.deepseekhot.AppViewModel
 import com.hotsteel.deepseekhot.BuildConfig
+import com.hotsteel.deepseekhot.data.AuthMode
+import com.hotsteel.deepseekhot.net.ModelCapabilities
+import com.hotsteel.deepseekhot.util.Sys
 import com.hotsteel.deepseekhot.ui.liquid.LiquidGlassButton
 import com.hotsteel.deepseekhot.ui.liquid.LiquidGlassToggle
 import com.hotsteel.deepseekhot.ui.liquid.LocalAmbientBackdrop
@@ -144,13 +147,68 @@ fun SettingsScreen(
                 SettingsCard(
                     title = "账号与接口",
                     icon = Icons.Rounded.Key,
-                    badge = if (s.apiKey.isNotBlank()) "已配置" else "未配置",
-                    badgeColor = if (s.apiKey.isNotBlank()) p.success else p.danger,
+                    badge = if (vm.hasCredentials) "已配置" else "未配置",
+                    badgeColor = if (vm.hasCredentials) p.success else p.danger,
                 ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AuthMode.entries.forEach { mode ->
+                            SelectableTile(mode.label, selected = s.authMode == mode, modifier = Modifier.weight(1f)) {
+                                vm.cancelOpenAiLogin()
+                                vm.updateSettings { it.copy(authMode = mode) }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    if (s.authMode == AuthMode.OPENAI_OAUTH) {
+                        Text(
+                            vm.openAiAccount?.let { "已登录：$it" } ?: "使用 ChatGPT 账号授权 Codex",
+                            color = p.text,
+                            fontSize = 14.sp,
+                        )
+                        Text(
+                            "在浏览器中完成设备码授权，返回应用后自动连接。使用账号的 Codex 权限与额度。",
+                            color = p.faint, fontSize = 12.sp,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                        vm.openAiDeviceCode?.let { code ->
+                            Text(code.userCode, color = p.primary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(8.dp))
+                            PrimaryButton("复制验证码并打开 OpenAI", Modifier.fillMaxWidth()) {
+                                Sys.copy(context, code.userCode, "验证码已复制")
+                                Sys.openUrl(context, code.verificationUrl)
+                            }
+                        }
+                        when {
+                            vm.openAiLoginBusy -> SecondaryButton("取消登录", Modifier.fillMaxWidth()) { vm.cancelOpenAiLogin() }
+                            vm.openAiAccount != null -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                PrimaryButton("刷新模型", Modifier.weight(1f)) { vm.refreshModels() }
+                                SecondaryButton("退出本机登录", Modifier.weight(1f)) { vm.signOutOpenAi() }
+                            }
+                            else -> PrimaryButton("登录 OpenAI", Modifier.fillMaxWidth()) { vm.beginOpenAiLogin() }
+                        }
+                        vm.openAiLoginError?.let {
+                            Text(it, color = p.danger, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                        }
+                    } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SecondaryButton("DeepSeek", Modifier.weight(1f)) {
+                            if (base != "https://api.deepseek.com") {
+                                base = "https://api.deepseek.com"
+                                key = ""
+                            }
+                        }
+                        SecondaryButton("OpenAI API", Modifier.weight(1f)) {
+                            if (base != "https://api.openai.com/v1") {
+                                base = "https://api.openai.com/v1"
+                                key = ""
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = key,
                         onValueChange = { key = it },
-                        label = { Text("DeepSeek API Key") },
+                        label = { Text("API Key") },
                         placeholder = { Text("sk-...", color = p.faint) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
@@ -200,9 +258,9 @@ fun SettingsScreen(
                             base = cleanBase
                             vm.updateSettings { it.copy(apiKey = key.trim(), baseUrl = cleanBase) }
                             vm.refreshModels()
-                            vm.refreshBalance()
+                            if (vm.gateway.supportsBalance) vm.refreshBalance()
                         }
-                        SecondaryButton("查询余额", Modifier.weight(1f)) { onUsage() }
+                        if (vm.gateway.supportsBalance) SecondaryButton("查询余额", Modifier.weight(1f)) { onUsage() }
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
@@ -211,8 +269,10 @@ fun SettingsScreen(
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
                     )
+                    }
                 }
 
+                if (!vm.gateway.isOpenAi) {
                 SettingsCard(
                     title = "网关兼容",
                     icon = Icons.Rounded.Security,
@@ -246,6 +306,7 @@ fun SettingsScreen(
                         )
                     }
                 }
+                }
 
                 SettingsCard(title = "模型与协议", icon = Icons.Rounded.Tune) {
                     SettingRow(
@@ -253,26 +314,30 @@ fun SettingsScreen(
                         value = vm.models.firstOrNull { it.id == s.model }?.displayName ?: s.model,
                         onClick = onModels,
                     )
-                    SettingsDivider()
-                    SettingRow(
-                        label = "思考强度",
-                        value = when (s.effort) {
-                            "none" -> "关闭"
-                            "low" -> "低"
-                            "high" -> "高（默认）"
-                            "max" -> "极限"
-                            else -> s.effort
-                        },
-                        onClick = onModels,
-                    )
+                    if (vm.capabilities.reasoning) {
+                        SettingsDivider()
+                        SettingRow(
+                            label = "思考强度",
+                            value = when (s.effort) {
+                                "none" -> "关闭"
+                                "minimal" -> "极速"
+                                "low" -> "低"
+                                "medium" -> "中"
+                                "high" -> "高"
+                                "max", "xhigh" -> "极限"
+                                else -> s.effort
+                            },
+                            onClick = onModels,
+                        )
+                    }
                     SettingsDivider()
                     SettingRow(
                         label = "接口格式",
-                        value = s.protocol.label,
-                        onClick = onModels,
+                        value = if (ModelCapabilities.isImageModel(s.model)) "Images API" else s.protocol.label,
+                        onClick = if (ModelCapabilities.isImageModel(s.model)) null else onModels,
                     )
                     Text(
-                        "同一套能力在 Chat Completions / Responses / Anthropic Messages 三种格式下均可用，可随时切换。",
+                        "可用协议与能力由当前提供商及模型决定，切换后会自动调整。",
                         color = p.faint,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
@@ -281,22 +346,30 @@ fun SettingsScreen(
                 }
 
                 SettingsCard(title = "对话能力", icon = Icons.Rounded.Language) {
-                    ToggleRow("联网搜索", "deepseek_web_search · 自动搜索网页并附来源引用", s.webSearch) {
+                    if (vm.capabilities.webSearch) {
+                    ToggleRow("联网搜索", "自动搜索网页并附来源引用", s.webSearch) {
                         vm.updateSettings { st -> st.copy(webSearch = it) }
                     }
                     SettingsDivider()
+                    }
+                    if (vm.capabilities.readUrl) {
                     ToggleRow("阅读链接", "deepseek_read_url · 自动抓取消息中的网页链接", s.readUrl) {
                         vm.updateSettings { st -> st.copy(readUrl = it) }
                     }
                     SettingsDivider()
+                    }
+                    if (vm.capabilities.deepSeekExtras) {
                     ToggleRow("内容安全", "safety_check: high · 命中风险时自动拦截", s.safetyCheck) {
                         vm.updateSettings { st -> st.copy(safetyCheck = it) }
                     }
                     SettingsDivider()
+                    }
+                    if (vm.capabilities.deepSeekExtras) {
                     ToggleRow("自动生成标题", "首轮对话结束后自动总结会话标题", s.autoTitle) {
                         vm.updateSettings { st -> st.copy(autoTitle = it) }
                     }
                     SettingsDivider()
+                    }
                     ToggleRow("注入时间与地点", "将日期、所在地与语言作为上下文元信息", s.includeMeta) {
                         vm.updateSettings { st -> st.copy(includeMeta = it) }
                     }
@@ -307,6 +380,61 @@ fun SettingsScreen(
                         s.cacheOptimization,
                     ) {
                         vm.updateSettings { st -> st.copy(cacheOptimization = it) }
+                    }
+                }
+
+                if (vm.capabilities.imageGeneration) {
+                    SettingsCard(title = "GPT 图像创作", icon = Icons.Rounded.Palette) {
+                        val defaultImgModel = ModelCapabilities.defaultImageModel(vm.gateway)
+                        if (!ModelCapabilities.isImageModel(s.model)) {
+                            ToggleRow("生图模式", "输入描述生成图片，附加图片可进行精修编辑", s.generateImages) {
+                                vm.updateSettings { st -> st.copy(generateImages = it) }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            SectionLabel("图像模型预设")
+                            Spacer(Modifier.height(6.dp))
+                            val modelPresets = if (vm.gateway.isCodex) {
+                                listOf("自动默认", "gpt-image-2", "gpt-image-1.5")
+                            } else {
+                                listOf("自动默认", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare")
+                            }
+                            ChipSelect(
+                                options = modelPresets,
+                                selected = s.imageModel.ifBlank { "自动默认" },
+                            ) { chosen ->
+                                val targetModel = if (chosen == "自动默认") "" else chosen
+                                vm.updateSettings { it.copy(imageModel = targetModel) }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = s.imageModel,
+                                onValueChange = { value -> vm.updateSettings { it.copy(imageModel = value.trim()) } },
+                                label = { Text("自定义图像模型 ID（留空用 $defaultImgModel）") },
+                                placeholder = { Text(defaultImgModel, color = p.faint) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = fieldColors(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        SectionLabel("图片尺寸")
+                        Spacer(Modifier.height(6.dp))
+                        ChipSelect(listOf("auto", "1024x1024", "1536x1024", "1024x1536"), s.imageSize) { value ->
+                            vm.updateSettings { it.copy(imageSize = value) }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        SectionLabel("画质")
+                        Spacer(Modifier.height(6.dp))
+                        ChipSelect(listOf("auto", "low", "medium", "high"), s.imageQuality) { value ->
+                            vm.updateSettings { it.copy(imageQuality = value) }
+                        }
+                        Text(
+                            "生成图支持全屏双指缩放、保存相册、原生分享与一键继续精修。可用图像模型及额度以当前账号为准。",
+                            color = p.faint,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
                     }
                 }
 
@@ -346,6 +474,7 @@ fun SettingsScreen(
                     }
                 }
 
+                if (vm.capabilities.voice) {
                 SettingsCard(title = "语音交互", icon = Icons.Rounded.RecordVoiceOver) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         VoiceChip("stella", "海星 · 女声", s.ttsVoice, Modifier.weight(1f)) {
@@ -386,6 +515,7 @@ fun SettingsScreen(
                         lineHeight = 16.sp,
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                }
                 }
 
                 SettingsCard(title = "外观与体验", icon = Icons.Rounded.DarkMode) {
@@ -447,7 +577,7 @@ fun SettingsScreen(
                 SettingsCard(title = "关于", icon = Icons.Rounded.Info) {
                     SettingRow(label = "关于 DeepSeek Hot", value = "v${BuildConfig.VERSION_NAME}", onClick = onAbout)
                     Text(
-                        "为 DeepSeek 全家桶应用 API 打造的第三方原生 Android 客户端。",
+                        "支持 DeepSeek 全家桶 API、OpenAI / ChatGPT OAuth（含 GPT Image 生图精修）与多网关动态适配的原生 Liquid Glass 客户端。",
                         color = p.faint,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,

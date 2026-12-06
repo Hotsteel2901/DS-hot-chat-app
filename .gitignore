@@ -14,3 +14,6 @@ captures/
 bump.log
 build-tail.log
 pr-body.md
+
+.projectmem/
+.codegraph/

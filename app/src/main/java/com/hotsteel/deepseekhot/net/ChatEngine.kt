@@ -8,6 +8,8 @@ import com.hotsteel.deepseekhot.data.Block
 import com.hotsteel.deepseekhot.data.ChatMsg
 import com.hotsteel.deepseekhot.data.Citation
 import com.hotsteel.deepseekhot.data.Conversation
+import com.hotsteel.deepseekhot.data.ModelInfo
+import com.hotsteel.deepseekhot.data.GeneratedImageStore
 import com.hotsteel.deepseekhot.data.PromptPresets
 import com.hotsteel.deepseekhot.data.Protocol
 import com.hotsteel.deepseekhot.data.Reply
@@ -15,10 +17,13 @@ import com.hotsteel.deepseekhot.data.Source
 import com.hotsteel.deepseekhot.data.Usage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
 sealed interface StreamEvent {
+    data class ImageReady(val image: Block.Image) : StreamEvent
     data class TextDelta(val text: String) : StreamEvent
     data class ThinkingDelta(val text: String) : StreamEvent
     data object ThinkingDone : StreamEvent
@@ -62,7 +67,11 @@ object Prompts {
         if (custom.isNotEmpty()) {
             append(custom)
         } else {
-            append(preset.systemPrompt)
+            if (Gateways.of(settings).isOpenAi && preset.id == "default") {
+                append("你是由 OpenAI 提供的 AI 助手。请用准确、简洁、有条理的方式回答，先给核心结论再展开细节；遇到不确定或时效性信息时明确说明，不要编造。使用规范 Markdown 排版，数学公式用 LaTeX，代码块务必标注语言名称。")
+            } else {
+                append(preset.systemPrompt)
+            }
         }
         if (settings.includeMeta) {
             append("\n\n[偏好] 界面语言：${settings.language}，用户所在地：${settings.location}，除非用户另有要求，请使用${settings.language}回答。")
@@ -82,27 +91,55 @@ object Prompts {
     }
 }
 
-class ChatEngine(private val api: ApiClient) {
-
-    private fun url(settings: AppSettings): String = Endpoints.chat(settings)
+class ChatEngine(private val api: ApiClient, private val imageStore: GeneratedImageStore? = null) {
 
     fun stream(
         conv: Conversation,
         settings: AppSettings,
         continueText: String? = null,
+        model: ModelInfo? = null,
     ): Flow<StreamEvent> = flow {
+        val capabilities = ModelCapabilities.of(settings, model)
+        if (capabilities.isGeneratingImage) {
+            val user = conv.messages.lastOrNull { it.role == "user" } ?: throw ApiException("请输入图片描述")
+            val prompt = user.text.trim()
+            if (prompt.isEmpty()) throw ApiException("请输入画面描述后再生成或编辑图片")
+            val inputImages = user.attachments.filter { it.isImage && it.status == "ready" }
+            emit(
+                StreamEvent.ToolStart(
+                    id = "image",
+                    name = "image_generation",
+                    kind = "image_generation",
+                    action = if (inputImages.isNotEmpty()) "edit" else "generate",
+                    queries = listOf(prompt.take(64)),
+                )
+            )
+            val response = api.generateImages(settings, prompt, inputImages)
+            val images = response.optJSONArray("data") ?: throw ApiException("图片接口未返回图片")
+            if (images.length() == 0) throw ApiException("图片接口返回为空")
+            for (i in 0 until images.length()) {
+                val item = images.getJSONObject(i)
+                val b64 = item.optString("b64_json").takeIf { it.isNotBlank() }
+                    ?: throw ApiException("图片接口未返回有效的 base64 图像数据")
+                val image = withContext(Dispatchers.IO) {
+                    requireNotNull(imageStore) { "图片存储尚未初始化" }.save(b64, prompt)
+                }
+                emit(StreamEvent.ImageReady(image))
+            }
+            response.optJSONObject("usage")?.let { emit(StreamEvent.Meta(usage = parseResponsesUsage(it))) }
+            emit(StreamEvent.ToolDone("image", kind = "image_generation"))
+            emit(StreamEvent.Done)
+            return@flow
+        }
         val system = Prompts.system(settings, conv)
-        val payload = when (settings.protocol) {
+        val payload = if (Gateways.of(settings).isOpenAi) {
+            withContext(Dispatchers.IO) { OpenAiRequests.body(conv, settings, system, continueText, capabilities) }
+        } else when (settings.protocol) {
             Protocol.CHAT -> chatBody(conv, settings, system, continueText)
             Protocol.RESPONSES -> responsesBody(conv, settings, system, continueText)
             Protocol.ANTHROPIC -> anthropicBody(conv, settings, system, continueText)
         }
-        val headers = api.headers(
-            settings,
-            beta = settings.protocol == Protocol.ANTHROPIC,
-            conversationId = conv.id,
-        )
-        val sse = api.stream(url(settings), headers, payload.toString())
+        val sse = api.chatStream(settings, conv.id, payload.toString())
         when (settings.protocol) {
             Protocol.CHAT -> collectChat(sse)
             Protocol.RESPONSES -> collectResponses(sse)
@@ -167,8 +204,8 @@ class ChatEngine(private val api: ApiClient) {
                 put("thinking", JSONObject().put("type", "disabled"))
             }
             tools(s).takeIf { it.length() > 0 }?.let { put("tools", it) }
-            if (s.safetyCheck) put("safety_check", JSONObject().put("level", "high"))
-            if (s.autoTitle && conv.messages.count { it.role == "assistant" } == 0) {
+            if (Gateways.of(s).isDeepSeek && s.safetyCheck) put("safety_check", JSONObject().put("level", "high"))
+            if (Gateways.of(s).isDeepSeek && s.autoTitle && conv.messages.count { it.role == "assistant" } == 0) {
                 put("title", JSONObject().put("enabled", true))
             }
         }
@@ -356,6 +393,7 @@ class ChatEngine(private val api: ApiClient) {
 
     private fun tools(s: AppSettings): JSONArray {
         val arr = JSONArray()
+        if (!Gateways.of(s).isDeepSeek) return arr
         if (s.webSearch) {
             arr.put(
                 if (s.protocol == Protocol.ANTHROPIC)
@@ -468,61 +506,103 @@ class ChatEngine(private val api: ApiClient) {
         emit(StreamEvent.CitationAdded(Citation(url = url, title = c.optString("title").takeIf { it.isNotBlank() })))
     }
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<StreamEvent>.collectResponses(sse: Flow<Sse>) {
+    internal suspend fun kotlinx.coroutines.flow.FlowCollector<StreamEvent>.collectResponses(sse: Flow<Sse>) {
+        val savedImageCallIds = mutableSetOf<String>()
         sse.collect { item ->
             if (item.data == "[DONE]") return@collect
             val o = runCatching { JSONObject(item.data) }.getOrNull() ?: return@collect
             val type = o.optString("type").ifBlank { item.event.orEmpty() }
             when (type) {
+                "error" -> throw ApiException(
+                    o.optJSONObject("error")?.optString("message")
+                        ?: o.optString("message").ifBlank { "OpenAI 流式请求失败" }
+                )
+
                 "response.output_text.delta" -> {
                     val d = o.optString("delta")
                     if (d.isNotEmpty()) emit(StreamEvent.TextDelta(d))
                 }
 
-                "response.reasoning_text.delta" -> {
+                "response.reasoning_text.delta", "response.reasoning_summary_text.delta" -> {
                     val d = o.optString("delta")
                     if (d.isNotEmpty()) emit(StreamEvent.ThinkingDelta(d))
                 }
 
-                "response.reasoning_text.done" -> emit(StreamEvent.ThinkingDone)
+                "response.reasoning_text.done", "response.reasoning_summary_text.done" -> emit(StreamEvent.ThinkingDone)
+
+                "response.refusal.delta" -> {
+                    o.optString("delta").takeIf { it.isNotEmpty() }?.let { emit(StreamEvent.TextDelta(it)) }
+                }
 
                 "response.output_item.added" -> {
                     val it0 = o.optJSONObject("item") ?: return@collect
-                    if (it0.optString("type") == "web_search_call") {
-                        val action = it0.optJSONObject("action")
-                        emit(
-                            StreamEvent.ToolStart(
-                                id = it0.optString("id"),
-                                name = "deepseek_web_search",
-                                kind = it0.optString("kind", "search"),
-                                action = action?.optString("type") ?: "search",
-                                queries = action?.optJSONArray("queries")?.let { a ->
-                                    (0 until a.length()).map { a.optString(it) }
-                                }.orEmpty(),
-                                url = action?.optString("url")?.takeIf { s -> s.isNotBlank() }
-                                    ?: action?.optJSONObject("page")?.optString("url"),
+                    when (it0.optString("type")) {
+                        "web_search_call" -> {
+                            val action = it0.optJSONObject("action")
+                            emit(
+                                StreamEvent.ToolStart(
+                                    id = it0.optString("id"),
+                                    name = "deepseek_web_search",
+                                    kind = it0.optString("kind", "search"),
+                                    action = action?.optString("type") ?: "search",
+                                    queries = action?.optJSONArray("queries")?.let { a ->
+                                        (0 until a.length()).map { a.optString(it) }
+                                    }.orEmpty(),
+                                    url = action?.optString("url")?.takeIf { s -> s.isNotBlank() }
+                                        ?: action?.optJSONObject("page")?.optString("url"),
+                                )
                             )
-                        )
+                        }
+
+                        "image_generation_call" -> {
+                            emit(
+                                StreamEvent.ToolStart(
+                                    id = it0.optString("id", "image"),
+                                    name = "image_generation",
+                                    kind = "image_generation",
+                                    action = "generate",
+                                )
+                            )
+                        }
                     }
                 }
 
                 "response.output_item.done" -> {
                     val it0 = o.optJSONObject("item") ?: return@collect
-                    if (it0.optString("type") == "web_search_call") {
-                        val action = it0.optJSONObject("action")
-                        val page = action?.optJSONObject("page")
-                        emit(
-                            StreamEvent.ToolDone(
-                                id = it0.optString("id"),
-                                sources = parseSources(action?.optJSONArray("sources")),
-                                status = it0.optString("status", "completed"),
-                                error = it0.optJSONObject("error")?.optString("code"),
-                                url = page?.optString("url"),
-                                title = page?.optString("title"),
-                                kind = it0.optString("kind", "search"),
-                                signature = it0.optString("signature").takeIf { it.isNotBlank() },
+                    when (it0.optString("type")) {
+                        "web_search_call" -> {
+                            val action = it0.optJSONObject("action")
+                            val page = action?.optJSONObject("page")
+                            emit(
+                                StreamEvent.ToolDone(
+                                    id = it0.optString("id"),
+                                    sources = parseSources(action?.optJSONArray("sources")),
+                                    status = it0.optString("status", "completed"),
+                                    error = it0.optJSONObject("error")?.optString("code"),
+                                    url = page?.optString("url"),
+                                    title = page?.optString("title"),
+                                    kind = it0.optString("kind", "search"),
+                                    signature = it0.optString("signature").takeIf { it.isNotBlank() },
+                                )
                             )
-                        )
+                        }
+
+                        "image_generation_call" -> {
+                            val callId = it0.optString("id", "image")
+                            val b64 = it0.optString("result")
+                            if (b64.isNotBlank() && imageStore != null && savedImageCallIds.add(callId)) {
+                                val prompt = it0.optString("revised_prompt")
+                                val img = withContext(Dispatchers.IO) { imageStore.save(b64, prompt) }
+                                emit(StreamEvent.ImageReady(img))
+                            }
+                            emit(
+                                StreamEvent.ToolDone(
+                                    id = callId,
+                                    status = it0.optString("status", "completed"),
+                                    kind = "image_generation",
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -542,6 +622,26 @@ class ChatEngine(private val api: ApiClient) {
 
                 "response.completed", "response.incomplete", "response.failed" -> {
                     val resp = o.optJSONObject("response")
+                    if (type == "response.failed") {
+                        throw ApiException(resp?.optJSONObject("error")?.optString("message") ?: "OpenAI 生成失败")
+                    }
+                    if (imageStore != null) {
+                        val outArr = resp?.optJSONArray("output")
+                        if (outArr != null) {
+                            for (i in 0 until outArr.length()) {
+                                val outItem = outArr.optJSONObject(i) ?: continue
+                                if (outItem.optString("type") == "image_generation_call") {
+                                    val callId = outItem.optString("id", "image_$i")
+                                    val b64 = outItem.optString("result")
+                                    if (b64.isNotBlank() && savedImageCallIds.add(callId)) {
+                                        val prompt = outItem.optString("revised_prompt")
+                                        val img = withContext(Dispatchers.IO) { imageStore.save(b64, prompt) }
+                                        emit(StreamEvent.ImageReady(img))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     val usage = resp?.optJSONObject("usage")?.let { parseResponsesUsage(it) }
                     val title = resp?.optString("title")?.takeIf { it.isNotBlank() }
                     val stop = when (type) {

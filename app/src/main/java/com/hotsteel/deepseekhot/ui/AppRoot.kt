@@ -134,8 +134,8 @@ private fun RootContent(vm: AppViewModel) {
         }
     }
 
-    LaunchedEffect(vm.settings.apiKey) {
-        if (vm.settings.apiKey.isNotBlank()) {
+    LaunchedEffect(vm.settings.apiKey, vm.settings.baseUrl, vm.settings.authMode, vm.openAiAccount) {
+        if (vm.hasCredentials) {
             vm.refreshModels(silent = true)
             vm.refreshBalance(silent = true)
         }
@@ -437,10 +437,17 @@ private fun DrawerContent(
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             ) {
                 Text(
-                    balance?.let { "余额 ¥${it.total}" } ?: "用量与余额",
+                    when {
+                        vm.gateway.supportsBalance && balance != null -> "余额 ¥${balance.total}"
+                        vm.gateway.isCodex && vm.openAiAccount != null -> vm.openAiAccount!!
+                        vm.gateway.supportsBalance -> "用量与余额"
+                        else -> "${vm.gateway.label} · 用量"
+                    },
                     color = p.text,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text("v${BuildConfig.VERSION_NAME}", color = p.faint, fontSize = 11.sp)
             }

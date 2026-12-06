@@ -1,25 +1,114 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
     <!--
-        全新原创图标「深海跃动鲸尾 · 极光脉冲（Deep Wave Prism）」：
-        彻底放弃旧版对话气泡与星芒样式，采用流线型对称跃起鲸尾双翼 + 极光内核折面 + 悬浮水珠，
-        全部几何坐标严格落在 66dp 自适应安全圆内（中心 54,54，半径 <= 31dp），
-        完美适配圆形/圆角矩形/水滴自适应图标及 Android 13+ Monochrome 单色主题图标。
+        全新彻底重绘图标「Liquid Prism Mobius · 液态莫比乌斯棱镜与炽核星芒」：
+        双层交织流光玻璃翼象征多引擎协同（DeepSeek + OpenAI / 深度推理 + 图像生成），
+        中央四芒星棱镜炽核代表灵感点亮，全部元素严格收敛在 (54,54) 半径 28dp 安全区内。
     -->
-    <!-- 主体流线跃动双翼（纯白雕塑主体） -->
+
+    <!-- 底层立体投影 -->
+    <path
+        android:fillColor="#44020617"
+        android:pathData="M54,29.5 C68.6,29.5 80.5,41.4 80.5,56.0 C80.5,70.6 68.6,82.5 54,82.5 C39.4,82.5 27.5,70.6 27.5,56.0 C27.5,41.4 39.4,29.5 54,29.5 Z M54,39.5 C44.9,39.5 37.5,46.9 37.5,56.0 C37.5,65.1 44.9,72.5 54,72.5 C63.1,72.5 70.5,65.1 70.5,56.0 C70.5,46.9 63.1,39.5 54,39.5 Z" />
+
+    <!-- 后层交织棱镜翼（电光青蓝 → 霓虹紫罗兰） -->
+    <path
+        android:pathData="M31.6,62.8 C26.2,52.2 29.8,38.8 40.2,32.0 C50.4,25.3 64.2,27.0 72.6,35.8 C74.4,37.7 74.1,40.7 72.0,42.3 C70.0,43.9 67.1,43.5 65.3,41.6 C59.8,35.8 50.8,34.7 44.1,39.1 C37.3,43.6 35.0,52.3 38.6,59.4 C40.0,62.0 38.9,65.1 36.4,66.3 C34.1,67.4 32.6,64.8 31.6,62.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="28"
+                android:startY="30"
+                android:endX="74"
+                android:endY="66"
+                android:type="linear">
+                <item android:color="#22D3EE" android:offset="0.0" />
+                <item android:color="#3B82F6" android:offset="0.5" />
+                <item android:color="#A855F7" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 前层液态玻璃主翼（冰晶纯白 → 极光天青 → 钴蓝） -->
+    <path
+        android:pathData="M76.4,45.2 C81.8,55.8 78.2,69.2 67.8,76.0 C57.6,82.7 43.8,81.0 35.4,72.2 C33.6,70.3 33.9,67.3 36.0,65.7 C38.0,64.1 40.9,64.5 42.7,66.4 C48.2,72.2 57.2,73.3 63.9,68.9 C70.7,64.4 73.0,55.7 69.4,48.6 C68.0,46.0 69.1,42.9 71.6,41.7 C73.9,40.6 75.4,43.2 76.4,45.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="78"
+                android:startY="42"
+                android:endX="34"
+                android:endY="78"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#E0F2FE" android:offset="0.36" />
+                <item android:color="#7DD3FC" android:offset="0.72" />
+                <item android:color="#60A5FA" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 玻璃上沿光学高光棱线 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M33.2,58.5 C29.8,49.4 33.4,38.8 42.0,33.2 C50.2,27.9 61.2,29.0 68.6,35.4"
+        android:strokeColor="#CCFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.05" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M74.8,49.5 C78.2,58.6 74.6,69.2 66.0,74.8 C57.8,80.1 46.8,79.0 39.4,72.6"
+        android:strokeColor="#B8E0F2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="0.95" />
+
+    <!-- 中心四芒星棱镜光晕 -->
+    <path
+        android:pathData="M54,35.5 C56.2,46.4 61.6,51.8 72.5,54.0 C61.6,56.2 56.2,61.6 54,72.5 C51.8,61.6 46.4,56.2 35.5,54.0 C46.4,51.8 51.8,46.4 54,35.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="54"
+                android:gradientRadius="19"
+                android:type="radial">
+                <item android:color="#6638BDF8" android:offset="0.0" />
+                <item android:color="#0038BDF8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 中心炽核四芒星雕塑（纯白高光核 + 冰蓝渐变折面） -->
+    <path
+        android:pathData="M54,38.2 C55.8,47.0 61.0,52.2 69.8,54.0 C61.0,55.8 55.8,61.0 54,69.8 C52.2,61.0 47.0,55.8 38.2,54.0 C47.0,52.2 52.2,47.0 54,38.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="44"
+                android:startY="42"
+                android:endX="64"
+                android:endY="66"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#F0F9FF" android:offset="0.45" />
+                <item android:color="#BAE6FD" android:offset="0.78" />
+                <item android:color="#C4B5FD" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 炽核内层菱形反光切面 -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,67.5 C54,57.5 46.8,47.8 36.2,43.2 C30.8,40.9 25.5,41.0 23.8,43.2 C22.5,44.9 24.4,49.8 29.8,54.8 C36.0,60.5 44.2,64.8 49.6,68.6 C51.4,69.9 52.8,71.8 54,74.2 C55.2,71.8 56.6,69.9 58.4,68.6 C63.8,64.8 72.0,60.5 78.2,54.8 C83.6,49.8 85.5,44.9 84.2,43.2 C82.5,41.0 77.2,40.9 71.8,43.2 C61.2,47.8 54,57.5 54,67.5 Z" />
-    <!-- 顶部极光菱形跃升核心（象征深度思考与灵感脉冲） -->
+        android:pathData="M54,46.8 L58.4,54.0 L54,61.2 L49.6,54.0 Z" />
+
+    <!-- 对角焦散悬浮光珠 -->
     <path
-        android:fillColor="#DCE7FF"
-        android:pathData="M54,28.5 C57.2,35.8 60.8,39.4 66.2,42.0 C60.8,44.6 57.2,48.2 54,55.5 C50.8,48.2 47.2,44.6 41.8,42.0 C47.2,39.4 50.8,35.8 54,28.5 Z" />
-    <!-- 底部灵动海浪涟漪弧线 -->
+        android:fillColor="#F8FAFC"
+        android:pathData="M73.2,31.2 A2.7,2.7 0 1,1 73.19,31.2 Z" />
     <path
-        android:fillColor="#9EC0FF"
-        android:pathData="M37.5,75.8 C42.8,79.6 48.2,81.4 54,81.4 C59.8,81.4 65.2,79.6 70.5,75.8 C65.8,77.3 60.1,78.1 54,78.1 C47.9,78.1 42.2,77.3 37.5,75.8 Z" />
+        android:fillColor="#7DD3FC"
+        android:pathData="M34.8,76.8 A2.2,2.2 0 1,1 34.79,76.8 Z" />
 </vector>
